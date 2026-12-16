@@ -1,0 +1,75 @@
+name: ghvisualize
+base: core24
+version: '0.1.0'
+license: GPL-3.0-or-later
+title: ghvisualize
+summary: Monitor issues, pull requests and security alerts of GitHub repos
+description: |
+  ghvisualize is a desktop dashboard for local clones of GitHub and GitHub
+  Enterprise repositories. For each repository it shows open issues, pull
+  requests by review state, Dependabot, code scanning and secret scanning
+  alerts, and the state of the local clone (branch, uncommitted files,
+  ahead/behind).
+
+  Data is collected with the bundled gh and git command line tools. To use
+  your existing gh login, connect these interfaces:
+
+    sudo snap connect ghvisualize:gh-config
+    sudo snap connect ghvisualize:password-manager-service
+    sudo snap connect ghvisualize:ssh-keys   # only for "git fetch" over ssh
+
+contact:
+  - sigsegv@radiotube.org
+
+issues:
+  - https://github.com/leakingmemory/ghvisualize/issues
+website:
+  - https://github.com/leakingmemory/ghvisualize
+
+source-code:
+  - https://github.com/leakingmemory/ghvisualize.git
+
+icon: assets/logo.svg
+grade: stable
+confinement: strict
+
+plugs:
+  gh-config:
+    interface: personal-files
+    read:
+      - $HOME/.config/gh
+
+apps:
+  ghvisualize:
+    command: bin/ghvisualize
+    desktop: usr/share/applications/ghvisualize.desktop
+    extensions: [gnome]
+    environment:
+      # Use the user's real gh login instead of the snap's $HOME.
+      GH_CONFIG_DIR: $SNAP_REAL_HOME/.config/gh
+      GH_NO_UPDATE_NOTIFIER: '1'
+      # git is staged from the archive; point it at its helpers in the snap.
+      GIT_EXEC_PATH: $SNAP/usr/lib/git-core
+    plugs:
+      - home
+      - removable-media
+      - network
+      - gh-config
+      - password-manager-service
+      - ssh-keys
+
+parts:
+  ghvisualize:
+    plugin: rust
+    source: .
+    rust-channel: stable
+    override-build: |
+      craftctl default
+      install -Dm644 ghvisualize.desktop \
+        "${CRAFT_PART_INSTALL}/usr/share/applications/ghvisualize.desktop"
+      sed -i 's|^Icon=.*|Icon=${SNAP}/meta/gui/icon.svg|' \
+        "${CRAFT_PART_INSTALL}/usr/share/applications/ghvisualize.desktop"
+    stage-packages:
+      - gh
+      - git
+      - openssh-client

@@ -3,11 +3,23 @@ mod backend;
 mod config;
 mod model;
 
+/// Desktop file id of the running package: `<id>.desktop` in Flatpak,
+/// `<snap>_<app>.desktop` in a snap, `ghvisualize.desktop` otherwise.
+fn app_id() -> String {
+    if let Ok(id) = std::env::var("FLATPAK_ID") {
+        id
+    } else if let Ok(snap) = std::env::var("SNAP_INSTANCE_NAME") {
+        format!("{snap}_ghvisualize")
+    } else {
+        "ghvisualize".into()
+    }
+}
+
 fn main() -> eframe::Result {
     let mut viewport = eframe::egui::ViewportBuilder::default()
         .with_title("ghvisualize")
         // Must match the desktop file name so Wayland compositors find the icon.
-        .with_app_id(std::env::var("FLATPAK_ID").unwrap_or_else(|_| "ghvisualize".into()))
+        .with_app_id(app_id())
         .with_inner_size([1350.0, 600.0]);
     if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../assets/logo-256.png")) {
         viewport = viewport.with_icon(icon);

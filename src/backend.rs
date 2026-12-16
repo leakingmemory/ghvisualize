@@ -195,15 +195,28 @@ fn fetch_dependabot(repo: &RepoEntry) -> Section<SeverityCounts> {
     }
 }
 
-/// Fetch all pages of a REST list endpoint. `--slurp` wraps pages in an outer array.
+/// Fetch all pages of a REST list endpoint.
+///
+/// Recent `gh` merges the pages of `--paginate` into one JSON array, older
+/// releases (e.g. 2.45 in Ubuntu 24.04, used by the snap) print one array per
+/// page back to back. `--slurp` only exists since 2.48, so instead parse the
+/// output as a stream of arrays, which works for both.
 fn rest_list(repo: &RepoEntry, endpoint: &str) -> Result<Vec<Value>> {
     let path = format!("repos/{}/{}/{}", repo.owner, repo.name, endpoint);
-    let v = gh_json(&repo.host, &["api", "--hostname", &repo.host, "--paginate", "--slurp", &path])?;
-    Ok(v.as_array()
-        .into_iter()
-        .flatten()
-        .flat_map(|page| page.as_array().cloned().unwrap_or_default())
-        .collect())
+    let mut c = gh(&repo.host);
+    c.args(["api", "--hostname", &repo.host, "--paginate", &path]);
+    parse_pages(&run(&mut c)?)
+}
+
+fn parse_pages(out: &str) -> Result<Vec<Value>> {
+    let mut items = Vec::new();
+    for page in serde_json::Deserializer::from_str(out).into_iter::<Value>() {
+        match page.context("invalid JSON from gh")? {
+            Value::Array(a) => items.extend(a),
+            other => bail!("unexpected response: {}", other),
+        }
+    }
+    Ok(items)
 }
 
 /// Shorten typical "feature disabled / forbidden" errors from the REST API.
@@ -305,6 +318,15 @@ pub fn fetch_status(stored: &RepoEntry, fetch_local_clone: bool) -> RepoStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_paginated_output() {
+        // Merged pages (current gh) and concatenated pages (gh < 2.48).
+        assert_eq!(parse_pages("[1,2,3]").unwrap().len(), 3);
+        assert_eq!(parse_pages("[1,2][3]\n[4]").unwrap().len(), 4);
+        assert_eq!(parse_pages("[]").unwrap().len(), 0);
+        assert!(parse_pages("{\"message\":\"x\"}").is_err());
+    }
 
     #[test]
     fn parses_remotes() {

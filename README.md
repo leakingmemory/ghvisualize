@@ -89,6 +89,21 @@ The Flatpak runs the **host's** `gh` and `git` through `flatpak-spawn --host`
 login and needs both tools installed on the host. It keeps its own config in
 `~/.var/app/org.radiotube.ghvisualize/config/ghvisualize/`.
 
+### Snap
+
+```sh
+snapcraft pack
+sudo snap install --dangerous ./ghvisualize_*.snap
+sudo snap connect ghvisualize:gh-config
+sudo snap connect ghvisualize:password-manager-service
+sudo snap connect ghvisualize:ssh-keys    # only needed for "git fetch" over ssh
+```
+
+The snap is strictly confined, so it bundles `gh` and `git` from Ubuntu 24.04
+instead of using the host's. The interfaces above let the bundled `gh` read
+your login (`~/.config/gh` plus the keyring), and let `git fetch` use your ssh
+keys. Without them those columns show `n/a`, with the reason on hover.
+
 ## License
 
 Copyright (C) 2026 the ghvisualize authors.
