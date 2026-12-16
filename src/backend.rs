@@ -43,6 +43,14 @@ fn host_cmd(program: &str, env: &[(&str, &str)]) -> Command {
     } else {
         let mut c = Command::new(program);
         c.envs(env.iter().copied());
+        // The release build is a GUI-subsystem program without a console, so
+        // each console child would otherwise flash up its own window.
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            c.creation_flags(CREATE_NO_WINDOW);
+        }
         c
     }
 }

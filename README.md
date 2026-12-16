@@ -104,6 +104,19 @@ instead of using the host's. The interfaces above let the bundled `gh` read
 your login (`~/.config/gh` plus the keyring), and let `git fetch` use your ssh
 keys. Without them those columns show `n/a`, with the reason on hover.
 
+### Windows
+
+The `Windows Build` workflow produces `ghvisualize-windows-x86_64.zip` (a
+single statically linked `ghvisualize.exe`) and an NSIS installer
+`ghvisualize-<version>-setup.exe`. To build locally with the MSVC toolchain:
+
+```powershell
+$env:RUSTFLAGS = "-C target-feature=+crt-static"
+cargo build --release
+```
+
+`gh` and `git` must be installed and on `PATH` (e.g. `winget install GitHub.cli Git.Git`).
+
 ## License
 
 Copyright (C) 2026 the ghvisualize authors.
