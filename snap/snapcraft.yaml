@@ -63,6 +63,10 @@ parts:
     plugin: rust
     source: .
     rust-channel: stable
+    # The rust plugin normally pulls in rustup itself, but not when the gnome
+    # extension adds its own build snap to the part.
+    build-snaps:
+      - rustup
     override-build: |
       craftctl default
       install -Dm644 ghvisualize.desktop \
