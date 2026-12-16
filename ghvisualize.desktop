@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=ghvisualize
+GenericName=Repository Monitor
+Comment=Monitor issues, pull requests and security alerts of GitHub repositories
+Exec=ghvisualize
+Icon=ghvisualize
+Terminal=false
+Categories=Development;RevisionControl;
+Keywords=git;github;pull request;issues;code review;security;
+StartupWMClass=ghvisualize

@@ -44,6 +44,30 @@ Config (repo list, auto-refresh interval, git-fetch toggle) is stored in
 cargo run --release
 ```
 
+## Installing
+
+```sh
+cargo build --release
+sudo ./install.sh                 # binary, desktop file and icons under /usr/local
+sudo DESTDIR=/ ./install.sh       # ... or under /usr
+```
+
+The script installs `bin/ghvisualize`, `share/applications/ghvisualize.desktop`
+and the icons in `share/icons/hicolor`. Variables:
+
+| Variable         | Default             | Meaning                                         |
+|------------------|---------------------|-------------------------------------------------|
+| `DESTDIR`        | `/usr/local`        | Install prefix (`/` means `/usr`)               |
+| `INSTALL_PREFIX` | empty               | Staging root for packaging (skips cache updates) |
+| `INSTALL_OWNER`  | `-o root -g root`   | Owner flags for `install`; set empty for a user install |
+| `INSTALL`        | `install`           | `install` program to use                        |
+
+User-local install without root:
+
+```sh
+INSTALL_OWNER="" DESTDIR="$HOME/.local" ./install.sh
+```
+
 ## License
 
 Copyright (C) 2026 the ghvisualize authors.
