@@ -1,15 +1,11 @@
 name: Windows Build
 
 # Builds the Windows executable (zip) and an NSIS installer from it. Both are
-# kept as workflow artifacts. Can be called from a release workflow.
+# kept as workflow artifacts. Windows runners are costly, so this runs only
+# when started by hand (gh workflow run windows.yml) or by the Release
+# workflow, which calls it to build the files it publishes.
 on:
   workflow_dispatch:
-  push:
-    branches:
-      - master
-  pull_request:
-    branches:
-      - master
   workflow_call:
 
 permissions:

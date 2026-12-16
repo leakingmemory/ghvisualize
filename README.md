@@ -108,7 +108,9 @@ keys. Without them those columns show `n/a`, with the reason on hover.
 
 The `Windows Build` workflow produces `ghvisualize-windows-x86_64.zip` (a
 single statically linked `ghvisualize.exe`) and an NSIS installer
-`ghvisualize-<version>-setup.exe`. To build locally with the MSVC toolchain:
+`ghvisualize-<version>-setup.exe`. It runs only when started by hand
+(`gh workflow run windows.yml`) or as part of a release. To build locally with
+the MSVC toolchain:
 
 ```powershell
 $env:RUSTFLAGS = "-C target-feature=+crt-static"
