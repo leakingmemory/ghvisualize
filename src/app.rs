@@ -9,6 +9,7 @@ use egui_extras::{Column, TableBuilder};
 use crate::about::About;
 use crate::backend;
 use crate::config::{Config, config_path};
+use crate::diff_window::{DiffAction, DiffWindow, diff_key};
 use crate::model::*;
 use crate::pr_dialog::{DialogAction, PrDialog};
 
@@ -20,6 +21,8 @@ enum Msg {
     PickerClosed,
     /// Open pull requests fetched for the dialog of the repo with this key.
     PullRequests(String, Result<Vec<PullRequest>, String>),
+    /// Parsed diff for the diff window with this key (see `diff_key`).
+    PullRequestDiff(String, Result<crate::diff::Diff, String>),
 }
 
 const ADD_SHORTCUT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::O);
@@ -41,6 +44,8 @@ pub struct App {
     about: About,
     /// Pull request windows, kept after closing so reopening is instant.
     pr_dialogs: Vec<PrDialog>,
+    /// Open diff windows; dropped when closed, as diffs can be large.
+    diff_windows: Vec<DiffWindow>,
 }
 
 const RED: Color32 = Color32::from_rgb(220, 60, 60);
@@ -64,6 +69,7 @@ impl App {
             pending_remove: None,
             about: About::default(),
             pr_dialogs: Vec::new(),
+            diff_windows: Vec::new(),
         };
         app.refresh_all(&cc.egui_ctx);
         app
@@ -152,6 +158,11 @@ impl App {
                     self.statuses.insert(key, status);
                 }
                 Msg::PickerClosed => self.picker_open = false,
+                Msg::PullRequestDiff(key, result) => {
+                    if let Some(w) = self.diff_windows.iter_mut().find(|w| w.key() == key) {
+                        w.set_result(result);
+                    }
+                }
                 Msg::PullRequests(key, result) => {
                     if let Some(d) = self.pr_dialogs.iter_mut().find(|d| d.repo.key() == key) {
                         d.set_result(result);
@@ -222,16 +233,64 @@ impl App {
 
     fn show_pr_dialogs(&mut self, ctx: &egui::Context) {
         for idx in 0..self.pr_dialogs.len() {
-            if self.pr_dialogs[idx].open && self.pr_dialogs[idx].show(ctx) == DialogAction::Refresh
-            {
-                self.fetch_pull_requests(idx, ctx);
+            if !self.pr_dialogs[idx].open {
+                continue;
+            }
+            match self.pr_dialogs[idx].show(ctx) {
+                DialogAction::None => {}
+                DialogAction::Refresh => self.fetch_pull_requests(idx, ctx),
+                DialogAction::OpenDiff(pr) => {
+                    let repo = self.pr_dialogs[idx].repo.clone();
+                    self.open_diff(repo, pr, ctx);
+                }
             }
         }
+        for idx in 0..self.diff_windows.len() {
+            if let DiffAction::Refresh = self.diff_windows[idx].show(ctx) {
+                self.fetch_diff(idx, ctx);
+            }
+        }
+        self.diff_windows.retain(|w| w.open);
+    }
+
+    /// Show the diff window of a pull request, loading the diff if it is new.
+    fn open_diff(&mut self, repo: RepoEntry, pr: PullRequest, ctx: &egui::Context) {
+        let key = diff_key(&repo, pr.number);
+        if let Some(w) = self.diff_windows.iter_mut().find(|w| w.key() == key) {
+            // Already open: bring it to the front.
+            ctx.move_to_top(egui::LayerId::new(
+                egui::Order::Middle,
+                egui::Id::unique(("pr-diff", key)),
+            ));
+            w.pr = pr;
+            return;
+        }
+        self.diff_windows.push(DiffWindow::new(repo, pr));
+        self.fetch_diff(self.diff_windows.len() - 1, ctx);
+    }
+
+    fn fetch_diff(&mut self, idx: usize, ctx: &egui::Context) {
+        let w = &mut self.diff_windows[idx];
+        if w.loading {
+            return;
+        }
+        w.loading = true;
+        let (repo, number, key) = (w.repo.clone(), w.pr.number, w.key());
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let result = backend::fetch_pull_request_diff(&repo, number)
+                .map(|text| crate::diff::parse(&text))
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(Msg::PullRequestDiff(key, result));
+            ctx.request_repaint();
+        });
     }
 
     fn remove(&mut self, key: &str) {
         self.config.repos.retain(|r| r.key() != key);
         self.pr_dialogs.retain(|d| d.repo.key() != key);
+        self.diff_windows.retain(|w| w.repo.key() != key);
         self.statuses.remove(key);
         self.save();
     }

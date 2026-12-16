@@ -5,6 +5,8 @@ mod about;
 mod app;
 mod backend;
 mod config;
+mod diff;
+mod diff_window;
 mod model;
 mod pr_dialog;
 

@@ -263,6 +263,22 @@ pub fn fetch_pull_requests(repo: &RepoEntry) -> Result<Vec<PullRequest>> {
     }
 }
 
+/// Fetch the unified diff of a pull request (base...head, as GitHub shows it).
+/// Blocking; call from a worker thread.
+pub fn fetch_pull_request_diff(repo: &RepoEntry, number: u64) -> Result<String> {
+    let path = format!("repos/{}/{}/pulls/{}", repo.owner, repo.name, number);
+    let mut c = gh(&repo.host);
+    c.args([
+        "api",
+        "--hostname",
+        &repo.host,
+        "-H",
+        "Accept: application/vnd.github.diff",
+        &path,
+    ]);
+    run(&mut c)
+}
+
 fn parse_pull_requests(nodes: &Value) -> Vec<PullRequest> {
     let s = |v: &Value| v.as_str().unwrap_or_default().to_string();
     let n = |v: &Value| v.as_u64().unwrap_or(0) as u32;
@@ -531,5 +547,24 @@ mod live {
         for p in prs.iter().take(3) {
             println!("{p:#?}");
         }
+        // Parse every open PR's diff and compare with GitHub's own counts.
+        let mut mismatches = 0;
+        for p in &prs {
+            let text = match super::fetch_pull_request_diff(&r, p.number) {
+                Ok(t) => t,
+                Err(e) => {
+                    println!("#{}: no diff: {e}", p.number);
+                    continue;
+                }
+            };
+            let d = crate::diff::parse(&text);
+            let got = (d.files.len() as u32, d.additions(), d.deletions());
+            let want = (p.changed_files, p.additions, p.deletions);
+            if got != want {
+                mismatches += 1;
+                println!("#{}: parsed {got:?}, GitHub says {want:?}", p.number);
+            }
+        }
+        println!("diffs checked: {}, mismatches: {mismatches}", prs.len());
     }
 }

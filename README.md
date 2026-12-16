@@ -35,7 +35,10 @@ Other menu items: **File → Refresh all** (F5), **File → Quit** (Ctrl+Q), and
 Click the pull request count to open a window listing the repo's open pull
 requests: title and labels, author, review state and requested reviewers, CI
 status, merge conflicts, branch, size and last update, with a filter and a
-"hide drafts" toggle. PR numbers and titles link to GitHub. The other counts
+"hide drafts" toggle. Click a PR's title to see its diff in the program: a file
+list (click to jump), collapsible files with old/new line numbers, and added and
+removed lines highlighted. GitHub's API refuses diffs that touch more than 300
+files; those show its error. PR numbers link to GitHub. The other counts
 open the matching page in the browser. `n/a` means the
 section could not be fetched. Hover over it to see why: usually the feature
 is not enabled or you lack the access it needs. Security alerts generally

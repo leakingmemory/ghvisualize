@@ -26,10 +26,11 @@ pub struct PrDialog {
 }
 
 /// What the dialog asks the app to do after drawing.
-#[derive(PartialEq, Eq)]
 pub enum DialogAction {
     None,
     Refresh,
+    /// Show the diff of this pull request.
+    OpenDiff(PullRequest),
 }
 
 impl PrDialog {
@@ -132,7 +133,9 @@ impl PrDialog {
                             prs.len(),
                             shown.len()
                         ));
-                        pr_table(ui, &key, &shown);
+                        if let Some(pr) = pr_table(ui, &key, &shown) {
+                            action = DialogAction::OpenDiff(pr);
+                        }
                     }
                 }
             });
@@ -141,7 +144,9 @@ impl PrDialog {
     }
 }
 
-fn pr_table(ui: &mut egui::Ui, key: &str, prs: &[&PullRequest]) {
+/// Draws the table; returns the pull request whose title was clicked.
+fn pr_table(ui: &mut egui::Ui, key: &str, prs: &[&PullRequest]) -> Option<PullRequest> {
+    let mut clicked = None;
     let now = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
@@ -163,7 +168,7 @@ fn pr_table(ui: &mut egui::Ui, key: &str, prs: &[&PullRequest]) {
         .header(22.0, |mut h| {
             for (title, tip) in [
                 ("#", "Click to open the pull request on GitHub"),
-                ("Title", "Labels follow the title"),
+                ("Title", "Click to show the diff; labels follow the title"),
                 ("Author", ""),
                 ("Review", "Review decision and requested reviewers"),
                 ("Checks", "Combined CI status of the latest commit"),
@@ -190,8 +195,8 @@ fn pr_table(ui: &mut egui::Ui, key: &str, prs: &[&PullRequest]) {
                     if pr.is_draft {
                         title = title.weak();
                     }
-                    if ui.link(title).on_hover_text(&pr.url).clicked() {
-                        ui.ctx().open_url(egui::OpenUrl::new_tab(&pr.url));
+                    if ui.link(title).on_hover_text("Show the diff").clicked() {
+                        clicked = Some(pr.clone());
                     }
                     for (name, color) in &pr.labels {
                         label_chip(ui, name, color);
@@ -229,6 +234,7 @@ fn pr_table(ui: &mut egui::Ui, key: &str, prs: &[&PullRequest]) {
                 });
             });
         });
+    clicked
 }
 
 fn review_cell(ui: &mut egui::Ui, pr: &PullRequest) {
