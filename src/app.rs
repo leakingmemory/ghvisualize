@@ -6,6 +6,7 @@ use std::time::{Duration, Instant, SystemTime};
 use eframe::egui::{self, Color32, Key, KeyboardShortcut, Modifiers, RichText};
 use egui_extras::{Column, TableBuilder};
 
+use crate::about::About;
 use crate::backend;
 use crate::config::{Config, config_path};
 use crate::model::*;
@@ -34,6 +35,7 @@ pub struct App {
     message: Option<(String, bool)>, // (text, is_error)
     last_refresh: Option<Instant>,
     pending_remove: Option<String>,
+    about: About,
 }
 
 const RED: Color32 = Color32::from_rgb(220, 60, 60);
@@ -55,6 +57,7 @@ impl App {
             message: None,
             last_refresh: None,
             pending_remove: None,
+            about: About::default(),
         };
         app.refresh_all(&cc.egui_ctx);
         app
@@ -247,6 +250,11 @@ impl App {
                 if let Some(p) = config_path() {
                     ui.separator();
                     ui.weak(format!("Config: {}", p.display()));
+                }
+            });
+            ui.menu_button("Help", |ui| {
+                if ui.button("About ghvisualize").clicked() {
+                    self.about.open = true;
                 }
             });
 
@@ -541,6 +549,8 @@ impl eframe::App for App {
                 egui::ScrollArea::horizontal().show(ui, |ui| self.table(ui));
             }
         });
+
+        self.about.show(ctx);
 
         // Highlight the window while folders are being dragged over it.
         if ctx.input(|i| !i.raw.hovered_files.is_empty()) {

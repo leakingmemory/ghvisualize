@@ -1,6 +1,7 @@
 // No console window for release builds on Windows (debug builds keep it for logs).
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod about;
 mod app;
 mod backend;
 mod config;

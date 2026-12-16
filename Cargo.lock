@@ -1305,6 +1305,7 @@ dependencies = [
  "directories",
  "eframe",
  "egui_extras",
+ "flate2",
  "rfd",
  "serde",
  "serde_json",
