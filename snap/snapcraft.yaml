@@ -63,10 +63,17 @@ parts:
     plugin: rust
     source: .
     rust-channel: stable
-    # The rust plugin normally pulls in rustup itself, but not when the gnome
-    # extension adds its own build snap to the part.
     build-snaps:
       - rustup
+    # The gnome extension puts the GNOME SDK first on PATH and its libraries on
+    # LD_LIBRARY_PATH for every part, which makes the rust plugin's
+    # "rustup dump-testament" check fail ("'rustup' not found"). This part is
+    # pure Rust and needs nothing from the SDK at build time (the desktop
+    # libraries are loaded at run time), so find rustup first and drop the
+    # SDK libraries. Part entries are applied after the extension's.
+    build-environment:
+      - PATH: /snap/bin:$PATH
+      - LD_LIBRARY_PATH: ''
     override-build: |
       craftctl default
       install -Dm644 ghvisualize.desktop \
