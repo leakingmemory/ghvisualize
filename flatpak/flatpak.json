@@ -1,0 +1,56 @@
+{
+  "id": "org.radiotube.ghvisualize",
+  "version": "0.1.0",
+  "runtime": "org.freedesktop.Platform",
+  "runtime-version": "25.08",
+  "sdk": "org.freedesktop.Sdk",
+  "sdk-extensions": [
+    "org.freedesktop.Sdk.Extension.rust-stable"
+  ],
+  "build-options": {
+    "append-path": "/usr/lib/sdk/rust-stable/bin"
+  },
+  "command": "ghvisualize",
+  "finish-args": [
+    "--share=ipc",
+    "--socket=wayland",
+    "--socket=fallback-x11",
+    "--device=dri",
+    "--filesystem=host",
+    "--talk-name=org.freedesktop.Flatpak"
+  ],
+  "modules": [
+    {
+      "name": "ghvisualize",
+      "buildsystem": "simple",
+      "build-commands": [
+        "cargo build --frozen --release",
+        "install -Dm755 target/release/ghvisualize \"${FLATPAK_DEST}/bin/ghvisualize\"",
+        "install -Dm644 ghvisualize.desktop \"${FLATPAK_DEST}/share/applications/${FLATPAK_ID}.desktop\"",
+        "sed -i -e \"s/^Icon=.*/Icon=${FLATPAK_ID}/\" -e \"s/^StartupWMClass=.*/StartupWMClass=${FLATPAK_ID}/\" \"${FLATPAK_DEST}/share/applications/${FLATPAK_ID}.desktop\"",
+        "install -Dm644 assets/logo.svg \"${FLATPAK_DEST}/share/icons/hicolor/scalable/apps/${FLATPAK_ID}.svg\"",
+        "for s in 32 64 256; do install -Dm644 \"assets/logo-${s}.png\" \"${FLATPAK_DEST}/share/icons/hicolor/${s}x${s}/apps/${FLATPAK_ID}.png\"; done"
+      ],
+      "sources": [
+        {
+          "type": "dir",
+          "path": "..",
+          "skip": [
+            "target",
+            ".flatpak-builder",
+            "build-dir",
+            "repo",
+            "snapcraft.token"
+          ]
+        },
+        "cargo-sources.json",
+        {
+          "type": "inline",
+          "dest": ".cargo",
+          "dest-filename": "config.toml",
+          "contents": "[source.crates-io]\nreplace-with = \"vendored\"\n\n[source.vendored]\ndirectory = \"cargo/vendor\""
+        }
+      ]
+    }
+  ]
+}

@@ -21,11 +21,39 @@ fn run(cmd: &mut Command) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+/// True when running inside a Flatpak sandbox.
+fn in_flatpak() -> bool {
+    static IN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *IN.get_or_init(|| Path::new("/.flatpak-info").exists())
+}
+
+/// Build a command for a host tool. Inside Flatpak the runtime has neither
+/// `gh` nor `git` (nor the user's gh credentials), so run the host's copies
+/// through `flatpak-spawn --host`. Environment variables must be passed as
+/// `--env=` arguments there, since the spawned process does not inherit ours.
+fn host_cmd(program: &str, env: &[(&str, &str)]) -> Command {
+    if in_flatpak() {
+        let mut c = Command::new("flatpak-spawn");
+        c.arg("--host");
+        for (k, v) in env {
+            c.arg(format!("--env={k}={v}"));
+        }
+        c.arg(program);
+        c
+    } else {
+        let mut c = Command::new(program);
+        c.envs(env.iter().copied());
+        c
+    }
+}
+
 fn gh(host: &str) -> Command {
-    let mut c = Command::new("gh");
     // GH_HOST makes `gh` pick the right enterprise credentials.
-    c.env("GH_HOST", host);
-    c
+    host_cmd("gh", &[("GH_HOST", host)])
+}
+
+fn git() -> Command {
+    host_cmd("git", &[])
 }
 
 fn gh_json(host: &str, args: &[&str]) -> Result<Value> {
@@ -68,7 +96,7 @@ pub fn resolve_clone(dir: &Path) -> Result<RepoEntry> {
     if !dir.is_dir() {
         bail!("{} is not a directory", dir.display());
     }
-    let git = |args: &[&str]| run(Command::new("git").arg("-C").arg(dir).args(args));
+    let git = |args: &[&str]| run(git().arg("-C").arg(dir).args(args));
     let top = git(&["rev-parse", "--show-toplevel"]).context("not a git repository")?;
     let remote_url = git(&["remote", "get-url", "origin"]).or_else(|_| -> Result<String> {
         let remotes = git(&["remote"])?;
@@ -211,7 +239,7 @@ fn fetch_secret_scanning(repo: &RepoEntry) -> Section<u32> {
 }
 
 fn fetch_local(path: &str) -> Section<LocalSummary> {
-    let out = run(Command::new("git").args(["-C", path, "status", "--porcelain=v2", "--branch"]))
+    let out = run(git().args(["-C", path, "status", "--porcelain=v2", "--branch"]))
         .map_err(|e| e.to_string())?;
     let mut s = LocalSummary::default();
     for line in out.lines() {
@@ -234,7 +262,7 @@ fn fetch_local(path: &str) -> Section<LocalSummary> {
 
 /// Optionally `git fetch` the local clone so ahead/behind is up to date.
 pub fn git_fetch(path: &str) -> Result<()> {
-    run(Command::new("git").args(["-C", path, "fetch", "--quiet"])).map(|_| ())
+    run(git().args(["-C", path, "fetch", "--quiet"])).map(|_| ())
 }
 
 /// Collect everything for one repository. Blocking; call from a worker thread.

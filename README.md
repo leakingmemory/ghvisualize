@@ -68,6 +68,27 @@ User-local install without root:
 INSTALL_OWNER="" DESTDIR="$HOME/.local" ./install.sh
 ```
 
+### Flatpak
+
+```sh
+flatpak install --user flathub org.freedesktop.Sdk//25.08 org.freedesktop.Platform//25.08 \
+    org.freedesktop.Sdk.Extension.rust-stable//25.08
+flatpak-builder --user --install --force-clean build-dir flatpak/flatpak.json
+flatpak run org.radiotube.ghvisualize
+```
+
+Crates are vendored from `flatpak/cargo-sources.json`. Regenerate it after
+changing `Cargo.lock`:
+
+```sh
+cratelist Cargo.lock --flatpak > flatpak/cargo-sources.json
+```
+
+The Flatpak runs the **host's** `gh` and `git` through `flatpak-spawn --host`
+(hence `--talk-name=org.freedesktop.Flatpak`), so it uses your existing `gh`
+login and needs both tools installed on the host. It keeps its own config in
+`~/.var/app/org.radiotube.ghvisualize/config/ghvisualize/`.
+
 ## License
 
 Copyright (C) 2026 the ghvisualize authors.
