@@ -32,7 +32,11 @@ Other menu items: **File → Refresh all** (F5), **File → Quit** (Ctrl+Q), and
 | Secrets       | REST `secret-scanning/alerts?state=open`                         |
 | Local clone   | `git status --porcelain=v2 --branch` (optionally after `git fetch`) |
 
-Click a count to open the matching page in the browser. `n/a` means the
+Click the pull request count to open a window listing the repo's open pull
+requests: title and labels, author, review state and requested reviewers, CI
+status, merge conflicts, branch, size and last update, with a filter and a
+"hide drafts" toggle. PR numbers and titles link to GitHub. The other counts
+open the matching page in the browser. `n/a` means the
 section could not be fetched. Hover over it to see why: usually the feature
 is not enabled or you lack the access it needs. Security alerts generally
 require admin or security-manager access to the repo.

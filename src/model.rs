@@ -106,3 +106,69 @@ pub struct RepoStatus {
     pub resolved: Option<RepoEntry>,
     pub fetched_at: std::time::SystemTime,
 }
+
+/// One open pull request as shown in the pull request dialog.
+#[derive(Debug, Clone)]
+pub struct PullRequest {
+    pub number: u64,
+    pub title: String,
+    pub url: String,
+    pub author: String,
+    pub is_draft: bool,
+    /// APPROVED, CHANGES_REQUESTED, REVIEW_REQUIRED, or None if no review is required.
+    pub review_decision: Option<String>,
+    /// MERGEABLE, CONFLICTING or UNKNOWN.
+    pub mergeable: String,
+    pub head_ref: String,
+    pub base_ref: String,
+    /// RFC 3339 timestamps as returned by the API.
+    pub created_at: String,
+    pub updated_at: String,
+    pub additions: u32,
+    pub deletions: u32,
+    pub changed_files: u32,
+    pub comments: u32,
+    /// (name, hex colour without '#')
+    pub labels: Vec<(String, String)>,
+    pub requested_reviewers: Vec<String>,
+    /// Combined CI state of the head commit: SUCCESS, FAILURE, ERROR, PENDING,
+    /// EXPECTED, or None when there are no checks.
+    pub checks: Option<String>,
+}
+
+/// Seconds since the Unix epoch for an RFC 3339 UTC timestamp such as
+/// `2026-12-16T14:49:01Z` (the format the GitHub API uses).
+pub fn parse_utc_timestamp(s: &str) -> Option<i64> {
+    let b = s.as_bytes();
+    if b.len() < 20 || b[4] != b'-' || b[7] != b'-' || b[10] != b'T' || !s.ends_with('Z') {
+        return None;
+    }
+    let num = |r: std::ops::Range<usize>| s.get(r)?.parse::<i64>().ok();
+    let (y, m, d) = (num(0..4)?, num(5..7)?, num(8..10)?);
+    let (hh, mm, ss) = (num(11..13)?, num(14..16)?, num(17..19)?);
+    // Days from civil date (Howard Hinnant's algorithm).
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    Some(days * 86400 + hh * 3600 + mm * 60 + ss)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_utc_timestamp;
+
+    #[test]
+    fn parses_timestamps() {
+        assert_eq!(parse_utc_timestamp("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(parse_utc_timestamp("2000-03-01T00:00:00Z"), Some(951868800));
+        assert_eq!(
+            parse_utc_timestamp("2026-12-16T14:49:01Z"),
+            Some(1797432541)
+        );
+        assert_eq!(parse_utc_timestamp("not a date"), None);
+    }
+}

@@ -6,6 +6,7 @@ mod app;
 mod backend;
 mod config;
 mod model;
+mod pr_dialog;
 
 /// Desktop file id of the running package: `<id>.desktop` in Flatpak,
 /// `<snap>_<app>.desktop` in a snap, `ghvisualize.desktop` otherwise.

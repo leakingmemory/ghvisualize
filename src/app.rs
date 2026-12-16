@@ -10,6 +10,7 @@ use crate::about::About;
 use crate::backend;
 use crate::config::{Config, config_path};
 use crate::model::*;
+use crate::pr_dialog::{DialogAction, PrDialog};
 
 enum Msg {
     Status(String, RepoStatus),
@@ -17,6 +18,8 @@ enum Msg {
     Added(Result<RepoEntry, String>),
     /// The folder picker closed (with or without a selection).
     PickerClosed,
+    /// Open pull requests fetched for the dialog of the repo with this key.
+    PullRequests(String, Result<Vec<PullRequest>, String>),
 }
 
 const ADD_SHORTCUT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::O);
@@ -36,6 +39,8 @@ pub struct App {
     last_refresh: Option<Instant>,
     pending_remove: Option<String>,
     about: About,
+    /// Pull request windows, kept after closing so reopening is instant.
+    pr_dialogs: Vec<PrDialog>,
 }
 
 const RED: Color32 = Color32::from_rgb(220, 60, 60);
@@ -58,6 +63,7 @@ impl App {
             last_refresh: None,
             pending_remove: None,
             about: About::default(),
+            pr_dialogs: Vec::new(),
         };
         app.refresh_all(&cc.egui_ctx);
         app
@@ -146,6 +152,11 @@ impl App {
                     self.statuses.insert(key, status);
                 }
                 Msg::PickerClosed => self.picker_open = false,
+                Msg::PullRequests(key, result) => {
+                    if let Some(d) = self.pr_dialogs.iter_mut().find(|d| d.repo.key() == key) {
+                        d.set_result(result);
+                    }
+                }
                 Msg::Added(result) => {
                     self.resolving = self.resolving.saturating_sub(1);
                     match result {
@@ -172,8 +183,55 @@ impl App {
         self.refresh(&entry, ctx);
     }
 
+    /// Show the pull request window of a repo, (re)loading its list.
+    fn open_pull_requests(&mut self, repo: &RepoEntry, ctx: &egui::Context) {
+        let idx = match self
+            .pr_dialogs
+            .iter()
+            .position(|d| d.repo.key() == repo.key())
+        {
+            Some(i) => {
+                // The remote may have changed since the window was created.
+                self.pr_dialogs[i].repo = repo.clone();
+                self.pr_dialogs[i].open = true;
+                i
+            }
+            None => {
+                self.pr_dialogs.push(PrDialog::new(repo.clone()));
+                self.pr_dialogs.len() - 1
+            }
+        };
+        self.fetch_pull_requests(idx, ctx);
+    }
+
+    fn fetch_pull_requests(&mut self, idx: usize, ctx: &egui::Context) {
+        let dialog = &mut self.pr_dialogs[idx];
+        if dialog.loading {
+            return;
+        }
+        dialog.loading = true;
+        let repo = dialog.repo.clone();
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let result = backend::fetch_pull_requests(&repo).map_err(|e| format!("{e:#}"));
+            let _ = tx.send(Msg::PullRequests(repo.key().to_string(), result));
+            ctx.request_repaint();
+        });
+    }
+
+    fn show_pr_dialogs(&mut self, ctx: &egui::Context) {
+        for idx in 0..self.pr_dialogs.len() {
+            if self.pr_dialogs[idx].open && self.pr_dialogs[idx].show(ctx) == DialogAction::Refresh
+            {
+                self.fetch_pull_requests(idx, ctx);
+            }
+        }
+    }
+
     fn remove(&mut self, key: &str) {
         self.config.repos.retain(|r| r.key() != key);
+        self.pr_dialogs.retain(|d| d.repo.key() != key);
         self.statuses.remove(key);
         self.save();
     }
@@ -286,6 +344,7 @@ impl App {
         let ctx = ui.ctx().clone();
         let repos = self.config.repos.clone();
         let mut to_refresh = Vec::new();
+        let mut show_prs = None;
         let mut to_remove = None;
 
         let headers = [
@@ -368,7 +427,11 @@ impl App {
                         });
                         row.col(|ui| {
                             section(ui, status.map(|s| &s.prs), loading, |ui, p| {
-                                count_link(ui, p.open, &repo.web_url("/pulls"), None);
+                                if count_label(ui, p.open, "Show the open pull requests", None)
+                                    .clicked()
+                                {
+                                    show_prs = Some(repo.clone());
+                                }
                                 if p.open > 0 {
                                     let txt = format!(
                                         "{}d · {}✔ · {}✘ · {}?",
@@ -428,6 +491,9 @@ impl App {
         for r in to_refresh {
             self.refresh(&r, &ctx);
         }
+        if let Some(r) = show_prs {
+            self.open_pull_requests(&r, &ctx);
+        }
         if let Some(k) = to_remove {
             self.pending_remove = None;
             self.remove(&k);
@@ -463,14 +529,25 @@ fn section<T>(
     }
 }
 
-fn count_link(ui: &mut egui::Ui, n: u32, url: &str, nonzero_color: Option<Color32>) {
+/// A clickable count: green when zero, `nonzero_color` (if any) otherwise.
+fn count_label(
+    ui: &mut egui::Ui,
+    n: u32,
+    hover: &str,
+    nonzero_color: Option<Color32>,
+) -> egui::Response {
     let mut text = RichText::new(n.to_string()).strong();
     if n == 0 {
         text = text.color(GREEN);
     } else if let Some(c) = nonzero_color {
         text = text.color(c);
     }
-    if ui.link(text).on_hover_text(url).clicked() {
+    ui.link(text).on_hover_text(hover)
+}
+
+/// A count that opens `url` in the browser when clicked.
+fn count_link(ui: &mut egui::Ui, n: u32, url: &str, nonzero_color: Option<Color32>) {
+    if count_label(ui, n, url, nonzero_color).clicked() {
         ui.ctx().open_url(egui::OpenUrl::new_tab(url));
     }
 }
@@ -551,6 +628,7 @@ impl eframe::App for App {
         });
 
         self.about.show(ctx);
+        self.show_pr_dialogs(ctx);
 
         // Highlight the window while folders are being dragged over it.
         if ctx.input(|i| !i.raw.hovered_files.is_empty()) {

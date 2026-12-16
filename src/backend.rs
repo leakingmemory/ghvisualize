@@ -146,6 +146,36 @@ query($owner: String!, $name: String!, $cursor: String) {
   }
 }"#;
 
+const PULL_REQUESTS_QUERY: &str = r#"
+query($owner: String!, $name: String!, $cursor: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequests(states: OPEN, first: 50, after: $cursor,
+                 orderBy: {field: UPDATED_AT, direction: DESC}) {
+      pageInfo { hasNextPage endCursor }
+      nodes {
+        number title url isDraft reviewDecision mergeable
+        author { login }
+        headRefName baseRefName createdAt updatedAt
+        additions deletions changedFiles
+        comments { totalCount }
+        labels(first: 10) { nodes { name color } }
+        reviewRequests(first: 10) {
+          nodes { requestedReviewer {
+            ... on User { login }
+            ... on Team { name }
+            ... on Bot { login }
+            ... on Mannequin { login }
+          } }
+        }
+        commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
+      }
+    }
+  }
+}"#;
+
+/// Upper bound on how many open PRs the dialog loads (pages of 50).
+const MAX_PULL_REQUESTS: usize = 1000;
+
 fn graphql(repo: &RepoEntry, query: &str, cursor: Option<&str>) -> Result<Value> {
     let q = format!("query={query}");
     let o = format!("owner={}", repo.owner);
@@ -157,9 +187,10 @@ fn graphql(repo: &RepoEntry, query: &str, cursor: Option<&str>) -> Result<Value>
         &repo.host,
         "-f",
         &q,
-        "-F",
+        // -f, not -F: -F would turn names like "2048" or "true" into numbers/booleans.
+        "-f",
         &o,
-        "-F",
+        "-f",
         &n,
     ];
     let c;
@@ -209,6 +240,73 @@ fn fetch_issues_and_prs(repo: &RepoEntry) -> (Section<IssueSummary>, Section<PrS
         }
     }
     (Ok(issues), Ok(prs))
+}
+
+/// Fetch the open pull requests of a repository, most recently updated first.
+/// Blocking; call from a worker thread.
+pub fn fetch_pull_requests(repo: &RepoEntry) -> Result<Vec<PullRequest>> {
+    let mut prs = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let v = graphql(repo, PULL_REQUESTS_QUERY, cursor.as_deref())?;
+        let conn = &v["data"]["repository"]["pullRequests"];
+        if conn.is_null() {
+            bail!("repository not found or not accessible");
+        }
+        prs.extend(parse_pull_requests(&conn["nodes"]));
+        let page = &conn["pageInfo"];
+        if page["hasNextPage"].as_bool() == Some(true) && prs.len() < MAX_PULL_REQUESTS {
+            cursor = page["endCursor"].as_str().map(String::from);
+        } else {
+            return Ok(prs);
+        }
+    }
+}
+
+fn parse_pull_requests(nodes: &Value) -> Vec<PullRequest> {
+    let s = |v: &Value| v.as_str().unwrap_or_default().to_string();
+    let n = |v: &Value| v.as_u64().unwrap_or(0) as u32;
+    nodes
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|p| PullRequest {
+            number: p["number"].as_u64().unwrap_or(0),
+            title: s(&p["title"]),
+            url: s(&p["url"]),
+            // Deleted accounts come back as a null author.
+            author: p["author"]["login"].as_str().unwrap_or("ghost").to_string(),
+            is_draft: p["isDraft"].as_bool().unwrap_or(false),
+            review_decision: p["reviewDecision"].as_str().map(String::from),
+            mergeable: s(&p["mergeable"]),
+            head_ref: s(&p["headRefName"]),
+            base_ref: s(&p["baseRefName"]),
+            created_at: s(&p["createdAt"]),
+            updated_at: s(&p["updatedAt"]),
+            additions: n(&p["additions"]),
+            deletions: n(&p["deletions"]),
+            changed_files: n(&p["changedFiles"]),
+            comments: n(&p["comments"]["totalCount"]),
+            labels: p["labels"]["nodes"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|l| (s(&l["name"]), s(&l["color"])))
+                .collect(),
+            requested_reviewers: p["reviewRequests"]["nodes"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|r| {
+                    let r = &r["requestedReviewer"];
+                    r["login"].as_str().or(r["name"].as_str()).map(String::from)
+                })
+                .collect(),
+            checks: p["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["state"]
+                .as_str()
+                .map(String::from),
+        })
+        .collect()
 }
 
 fn fetch_dependabot(repo: &RepoEntry) -> Section<SeverityCounts> {
@@ -368,6 +466,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn parses_pull_requests() {
+        let nodes: Value = serde_json::from_str(
+            r#"[{"number": 7, "title": "Fix it", "url": "https://github.com/o/r/pull/7",
+                 "isDraft": false, "reviewDecision": "APPROVED", "mergeable": "MERGEABLE",
+                 "author": {"login": "alice"}, "headRefName": "fix", "baseRefName": "master",
+                 "createdAt": "2026-12-01T10:00:00Z", "updatedAt": "2026-12-02T10:00:00Z",
+                 "additions": 10, "deletions": 2, "changedFiles": 3,
+                 "comments": {"totalCount": 4},
+                 "labels": {"nodes": [{"name": "bug", "color": "d73a4a"}]},
+                 "reviewRequests": {"nodes": [{"requestedReviewer": {"login": "bob"}},
+                                              {"requestedReviewer": {"name": "core"}}]},
+                 "commits": {"nodes": [{"commit": {"statusCheckRollup": {"state": "FAILURE"}}}]}},
+                {"number": 8, "title": "Draft", "url": "u", "isDraft": true,
+                 "reviewDecision": null, "author": null,
+                 "commits": {"nodes": [{"commit": {"statusCheckRollup": null}}]}}]"#,
+        )
+        .unwrap();
+        let prs = parse_pull_requests(&nodes);
+        assert_eq!(prs.len(), 2);
+        assert_eq!(prs[0].author, "alice");
+        assert_eq!(prs[0].review_decision.as_deref(), Some("APPROVED"));
+        assert_eq!(prs[0].labels, vec![("bug".into(), "d73a4a".into())]);
+        assert_eq!(prs[0].requested_reviewers, vec!["bob", "core"]);
+        assert_eq!(prs[0].checks.as_deref(), Some("FAILURE"));
+        assert_eq!(prs[1].author, "ghost");
+        assert!(prs[1].is_draft);
+        assert_eq!(prs[1].checks, None);
+    }
+
+    #[test]
     fn parses_paginated_output() {
         // Merged pages (current gh) and concatenated pages (gh < 2.48).
         assert_eq!(parse_pages("[1,2,3]").unwrap().len(), 3);
@@ -398,5 +526,10 @@ mod live {
         let dir = std::env::var("REPO_DIR").unwrap();
         let r = super::resolve_clone(std::path::Path::new(&dir)).unwrap();
         println!("{:#?}", super::fetch_status(&r, false));
+        let prs = super::fetch_pull_requests(&r).unwrap();
+        println!("{} open PRs", prs.len());
+        for p in prs.iter().take(3) {
+            println!("{p:#?}");
+        }
     }
 }
