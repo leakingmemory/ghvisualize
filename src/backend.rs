@@ -6,6 +6,7 @@ use std::process::Command;
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::Value;
 
+use crate::merge::{AutoMerge, MergeMethod, MergeOp, MergeSettings};
 use crate::model::*;
 
 /// Run a command and return stdout, or an error containing stderr.
@@ -149,11 +150,15 @@ query($owner: String!, $name: String!, $cursor: String) {
 const PULL_REQUESTS_QUERY: &str = r#"
 query($owner: String!, $name: String!, $cursor: String) {
   repository(owner: $owner, name: $name) {
+    mergeCommitAllowed squashMergeAllowed rebaseMergeAllowed autoMergeAllowed
+    viewerPermission viewerDefaultMergeMethod
     pullRequests(states: OPEN, first: PAGE_SIZE, after: $cursor,
                  orderBy: {field: UPDATED_AT, direction: DESC}) {
       pageInfo { hasNextPage endCursor }
       nodes {
-        number title url isDraft reviewDecision mergeable
+        id number title url isDraft reviewDecision mergeable
+        mergeStateStatus viewerCanUpdateBranch
+        autoMergeRequest { mergeMethod enabledBy { login } }
         author { login }
         headRefName baseRefName headRefOid baseRefOid isCrossRepository
         createdAt updatedAt
@@ -251,16 +256,16 @@ fn fetch_issues_and_prs(repo: &RepoEntry) -> (Section<IssueSummary>, Section<PrS
 /// Blocking; call from a worker thread.
 #[cfg(test)]
 pub fn fetch_pull_requests(repo: &RepoEntry) -> Result<Vec<PullRequest>> {
-    fetch_pull_requests_paged(repo, |_| {})
+    fetch_pull_requests_paged(repo, |_| {}).map(|l| l.prs)
 }
 
 /// Like [`fetch_pull_requests`], calling `on_page` with everything loaded so
 /// far after each page except the last, so a UI can show partial results.
 pub fn fetch_pull_requests_paged(
     repo: &RepoEntry,
-    mut on_page: impl FnMut(&[PullRequest]),
-) -> Result<Vec<PullRequest>> {
-    let mut prs = Vec::new();
+    mut on_page: impl FnMut(&PullRequestList),
+) -> Result<PullRequestList> {
+    let mut list = PullRequestList::default();
     let mut cursor: Option<String> = None;
     let mut page_size = PR_PAGE_SIZE;
     let mut retries = 0;
@@ -278,17 +283,19 @@ pub fn fetch_pull_requests_paged(
             Err(e) => return Err(e),
         };
         retries = 0;
-        let conn = &v["data"]["repository"]["pullRequests"];
+        let r = &v["data"]["repository"];
+        let conn = &r["pullRequests"];
         if conn.is_null() {
             bail!("repository not found or not accessible");
         }
-        prs.extend(parse_pull_requests(&conn["nodes"]));
+        list.merge = parse_merge_settings(r);
+        list.prs.extend(parse_pull_requests(&conn["nodes"]));
         let page = &conn["pageInfo"];
-        if page["hasNextPage"].as_bool() == Some(true) && prs.len() < MAX_PULL_REQUESTS {
+        if page["hasNextPage"].as_bool() == Some(true) && list.prs.len() < MAX_PULL_REQUESTS {
             cursor = page["endCursor"].as_str().map(String::from);
-            on_page(&prs);
+            on_page(&list);
         } else {
-            return Ok(prs);
+            return Ok(list);
         }
     }
 }
@@ -467,6 +474,158 @@ pub fn fetch_pull_request_diff(repo: &RepoEntry, number: u64) -> Result<String> 
     run(&mut c)
 }
 
+fn parse_merge_settings(r: &Value) -> MergeSettings {
+    let flag = |k: &str| r[k].as_bool().unwrap_or(false);
+    MergeSettings {
+        merge_allowed: flag("mergeCommitAllowed"),
+        squash_allowed: flag("squashMergeAllowed"),
+        rebase_allowed: flag("rebaseMergeAllowed"),
+        auto_merge_allowed: flag("autoMergeAllowed"),
+        viewer_permission: r["viewerPermission"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string(),
+        default_method: r["viewerDefaultMergeMethod"]
+            .as_str()
+            .and_then(MergeMethod::from_graphql),
+    }
+}
+
+/// Carry out a merge-related change on GitHub; returns a short description of
+/// what happened. Every change names the head commit it was decided on, so
+/// GitHub refuses it if the pull request changed in the meantime.
+/// Blocking; call from a worker thread.
+pub fn run_merge_op(repo: &RepoEntry, op: &MergeOp) -> Result<String> {
+    let pulls = format!("repos/{}/{}/pulls", repo.owner, repo.name);
+    match op {
+        MergeOp::Merge {
+            number,
+            head_oid,
+            method,
+            title,
+            body,
+        } => {
+            let path = format!("{pulls}/{number}/merge");
+            let mut args = vec![
+                "api".to_string(),
+                "--hostname".into(),
+                repo.host.clone(),
+                "-X".into(),
+                "PUT".into(),
+                path,
+                "-f".into(),
+                format!("merge_method={}", method.rest_name()),
+                "-f".into(),
+                format!("sha={head_oid}"),
+            ];
+            if method.has_message() && !title.trim().is_empty() {
+                args.extend(["-f".into(), format!("commit_title={}", title.trim())]);
+            }
+            if method.has_message() && !body.trim().is_empty() {
+                args.extend(["-f".into(), format!("commit_message={}", body.trim())]);
+            }
+            let v = gh_json(
+                &repo.host,
+                &args.iter().map(String::as_str).collect::<Vec<_>>(),
+            )?;
+            let sha = v["sha"].as_str().unwrap_or_default();
+            Ok(format!(
+                "Merged #{number} ({}){}",
+                method.rest_name(),
+                if sha.is_empty() {
+                    String::new()
+                } else {
+                    format!(" as {}", &sha[..sha.len().min(10)])
+                }
+            ))
+        }
+        MergeOp::UpdateBranch { number, head_oid } => {
+            let path = format!("{pulls}/{number}/update-branch");
+            let expected = format!("expected_head_sha={head_oid}");
+            gh_json(
+                &repo.host,
+                &[
+                    "api",
+                    "--hostname",
+                    &repo.host,
+                    "-X",
+                    "PUT",
+                    &path,
+                    "-f",
+                    &expected,
+                ],
+            )?;
+            Ok(format!(
+                "Updating #{number} with its base branch; GitHub does this in the background"
+            ))
+        }
+        MergeOp::EnableAutoMerge {
+            number,
+            pr_id,
+            head_oid,
+            method,
+            title,
+            body,
+        } => {
+            let mut vars = vec![
+                ("id", pr_id.as_str()),
+                ("oid", head_oid.as_str()),
+                ("method", method.graphql_name()),
+            ];
+            let (title, body) = (title.trim(), body.trim());
+            if method.has_message() && !title.is_empty() {
+                vars.push(("headline", title));
+            }
+            if method.has_message() && !body.is_empty() {
+                vars.push(("body", body));
+            }
+            graphql_mutation(
+                &repo.host,
+                r#"mutation($id: ID!, $oid: GitObjectID!, $method: PullRequestMergeMethod!,
+                            $headline: String, $body: String) {
+                  enablePullRequestAutoMerge(input: {pullRequestId: $id, expectedHeadOid: $oid,
+                      mergeMethod: $method, commitHeadline: $headline, commitBody: $body}) {
+                    pullRequest { number }
+                  }
+                }"#,
+                &vars,
+            )?;
+            Ok(format!(
+                "Auto-merge ({}) enabled for #{number}; GitHub merges it when it can",
+                method.rest_name()
+            ))
+        }
+        MergeOp::DisableAutoMerge { number, pr_id } => {
+            graphql_mutation(
+                &repo.host,
+                r#"mutation($id: ID!) {
+                  disablePullRequestAutoMerge(input: {pullRequestId: $id}) {
+                    pullRequest { number }
+                  }
+                }"#,
+                &[("id", pr_id.as_str())],
+            )?;
+            Ok(format!("Auto-merge cancelled for #{number}"))
+        }
+    }
+}
+
+/// Run a GraphQL mutation with string variables (passed with -f, so values are
+/// never reinterpreted as numbers or booleans).
+fn graphql_mutation(host: &str, query: &str, vars: &[(&str, &str)]) -> Result<Value> {
+    let q = format!("query={query}");
+    let pairs: Vec<String> = vars.iter().map(|(k, v)| format!("{k}={v}")).collect();
+    let mut args = vec!["api", "graphql", "--hostname", host, "-f", &q];
+    for p in &pairs {
+        args.extend(["-f", p.as_str()]);
+    }
+    let v = gh_json(host, &args)?;
+    if let Some(errs) = v["errors"].as_array().filter(|e| !e.is_empty()) {
+        bail!("{}", errs[0]["message"].as_str().unwrap_or("GraphQL error"));
+    }
+    Ok(v)
+}
+
 fn parse_pull_requests(nodes: &Value) -> Vec<PullRequest> {
     let s = |v: &Value| v.as_str().unwrap_or_default().to_string();
     let n = |v: &Value| v.as_u64().unwrap_or(0) as u32;
@@ -476,6 +635,20 @@ fn parse_pull_requests(nodes: &Value) -> Vec<PullRequest> {
         .flatten()
         .map(|p| PullRequest {
             number: p["number"].as_u64().unwrap_or(0),
+            id: s(&p["id"]),
+            merge_state_status: s(&p["mergeStateStatus"]),
+            can_update_branch: p["viewerCanUpdateBranch"].as_bool().unwrap_or(false),
+            auto_merge: p["autoMergeRequest"].as_object().map(|a| AutoMerge {
+                method: a
+                    .get("mergeMethod")
+                    .and_then(Value::as_str)
+                    .and_then(MergeMethod::from_graphql),
+                enabled_by: a
+                    .get("enabledBy")
+                    .and_then(|b| b["login"].as_str())
+                    .unwrap_or("someone")
+                    .to_string(),
+            }),
             title: s(&p["title"]),
             url: s(&p["url"]),
             // Deleted accounts come back as a null author.
@@ -761,6 +934,26 @@ mod live {
                 .map(|&c| format!("#{}", prs[c].number))
                 .collect();
             println!("  {} <- {}", prs[info[i].root].base_ref, chain.join(" <- "));
+        }
+        // Merge readiness as the dialog shows it.
+        let list = super::fetch_pull_requests_paged(&r, |_| {}).unwrap();
+        println!("merge settings: {:?}", list.merge);
+        let mut counts = std::collections::BTreeMap::new();
+        for p in &list.prs {
+            let k = match crate::merge::readiness(p) {
+                crate::merge::Readiness::Ready { warning: None } => "ready".to_string(),
+                crate::merge::Readiness::Ready { .. } => "ready (warning)".to_string(),
+                crate::merge::Readiness::Waiting { reasons } => format!("waiting: {}", reasons[0]),
+                crate::merge::Readiness::Behind => "behind".to_string(),
+                crate::merge::Readiness::AutoMergeEnabled(_) => "auto-merge on".to_string(),
+                crate::merge::Readiness::Blocked { reason } => format!("blocked: {reason}"),
+                crate::merge::Readiness::Unknown => "unknown".to_string(),
+            };
+            *counts.entry(k).or_insert(0) += 1;
+        }
+        println!("readiness: {counts:?}");
+        if std::env::var("SKIP_DIFFS").is_ok() {
+            return;
         }
         // The deepest stacked PR: whole-stack diff from GitHub vs computed locally.
         let i = *stacked.iter().max_by_key(|&&i| info[i].depth).unwrap();

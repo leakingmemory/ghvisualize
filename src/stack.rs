@@ -149,26 +149,9 @@ mod tests {
     fn pr(number: u64, head: &str, base: &str) -> PullRequest {
         PullRequest {
             number,
-            title: String::new(),
-            url: String::new(),
-            author: String::new(),
-            is_draft: false,
-            review_decision: None,
-            mergeable: String::new(),
             head_ref: head.into(),
             base_ref: base.into(),
-            head_oid: String::new(),
-            base_oid: String::new(),
-            is_cross_repository: false,
-            created_at: String::new(),
-            updated_at: String::new(),
-            additions: 0,
-            deletions: 0,
-            changed_files: 0,
-            comments: 0,
-            labels: Vec::new(),
-            requested_reviewers: Vec::new(),
-            checks: None,
+            ..PullRequest::default()
         }
     }
 

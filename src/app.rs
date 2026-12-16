@@ -20,9 +20,11 @@ enum Msg {
     /// The folder picker closed (with or without a selection).
     PickerClosed,
     /// Open pull requests fetched for the dialog of the repo with this key.
-    PullRequests(String, Result<Vec<PullRequest>, String>),
+    PullRequests(String, Result<crate::model::PullRequestList, String>),
     /// Pull requests loaded so far while more pages are coming.
-    PullRequestsPartial(String, Vec<PullRequest>),
+    PullRequestsPartial(String, crate::model::PullRequestList),
+    /// A merge operation finished for the repo with this key.
+    MergeOpDone(String, Result<String, String>),
     /// Parsed diff for the diff window with this key (see `diff_key`).
     /// The note says where the diff came from when not from GitHub.
     PullRequestDiff(String, Result<(crate::diff::Diff, Option<String>), String>),
@@ -166,6 +168,18 @@ impl App {
                         w.set_result(result);
                     }
                 }
+                Msg::MergeOpDone(key, result) => {
+                    let ok = result.is_ok();
+                    if let Some(idx) = self.pr_dialogs.iter().position(|d| d.repo.key() == key) {
+                        self.pr_dialogs[idx].op_finished(result);
+                        if ok {
+                            // Show the new state: the PR list and the repo's counts.
+                            self.fetch_pull_requests(idx, ctx);
+                            let repo = self.pr_dialogs[idx].repo.clone();
+                            self.refresh(&repo, ctx);
+                        }
+                    }
+                }
                 Msg::PullRequestsPartial(key, prs) => {
                     if let Some(d) = self.pr_dialogs.iter_mut().find(|d| d.repo.key() == key) {
                         d.set_partial(prs);
@@ -235,7 +249,7 @@ impl App {
         std::thread::spawn(move || {
             let key = repo.key().to_string();
             let result = backend::fetch_pull_requests_paged(&repo, |sofar| {
-                let _ = tx.send(Msg::PullRequestsPartial(key.clone(), sofar.to_vec()));
+                let _ = tx.send(Msg::PullRequestsPartial(key.clone(), sofar.clone()));
                 ctx.request_repaint();
             })
             .map_err(|e| format!("{e:#}"));
@@ -252,6 +266,17 @@ impl App {
             match self.pr_dialogs[idx].show(ctx) {
                 DialogAction::None => {}
                 DialogAction::Refresh => self.fetch_pull_requests(idx, ctx),
+                DialogAction::RunOp(op) => {
+                    let repo = self.pr_dialogs[idx].repo.clone();
+                    let tx = self.tx.clone();
+                    let ctx = ctx.clone();
+                    std::thread::spawn(move || {
+                        let result =
+                            backend::run_merge_op(&repo, &op).map_err(|e| format!("{e:#}"));
+                        let _ = tx.send(Msg::MergeOpDone(repo.key().to_string(), result));
+                        ctx.request_repaint();
+                    });
+                }
                 DialogAction::OpenDiff(pr, stack) => {
                     let repo = self.pr_dialogs[idx].repo.clone();
                     self.open_diff(repo, pr, stack, ctx);

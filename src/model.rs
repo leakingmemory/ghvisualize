@@ -108,9 +108,11 @@ pub struct RepoStatus {
 }
 
 /// One open pull request as shown in the pull request dialog.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct PullRequest {
     pub number: u64,
+    /// GraphQL node id (for mutations such as enabling auto-merge).
+    pub id: String,
     pub title: String,
     pub url: String,
     pub author: String,
@@ -139,6 +141,20 @@ pub struct PullRequest {
     /// Combined CI state of the head commit: SUCCESS, FAILURE, ERROR, PENDING,
     /// EXPECTED, or None when there are no checks.
     pub checks: Option<String>,
+    /// GitHub's mergeStateStatus: CLEAN, HAS_HOOKS, UNSTABLE, BLOCKED, BEHIND,
+    /// DIRTY, DRAFT or UNKNOWN.
+    pub merge_state_status: String,
+    /// Set when auto-merge is enabled.
+    pub auto_merge: Option<crate::merge::AutoMerge>,
+    /// The viewer may merge the base branch into the head branch.
+    pub can_update_branch: bool,
+}
+
+/// The open pull requests of a repository and its merge settings.
+#[derive(Debug, Clone, Default)]
+pub struct PullRequestList {
+    pub prs: Vec<PullRequest>,
+    pub merge: crate::merge::MergeSettings,
 }
 
 /// Seconds since the Unix epoch for an RFC 3339 UTC timestamp such as

@@ -7,6 +7,8 @@ mod backend;
 mod config;
 mod diff;
 mod diff_window;
+mod merge;
+mod merge_dialog;
 mod model;
 mod pr_dialog;
 mod stack;

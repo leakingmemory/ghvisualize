@@ -50,7 +50,19 @@ shows each PR indented under the one it builds on, the Stack column says
 the rest. The diff of a stacked PR can show either this PR alone (against
 the PR below it, as on GitHub) or the whole stack against the branch the
 bottom PR targets. Big repositories load page by page, with the list
-filling in as pages arrive. The other counts
+filling in as pages arrive.
+
+The Merge column says what each pull request needs. Ready ones get a
+**Merge…** button. When only things that can resolve themselves block it
+(reviews, required checks), **Auto-merge…** lets GitHub merge it once they
+pass. A branch that is behind a strict base can be **Update**d. Conflicts and
+drafts are shown as blockers. The merge dialog offers the methods the
+repository allows (merge commit, squash, rebase), lets you edit the commit
+title and message, and warns about stacked pull requests. Every action names
+the head commit it was decided on, so GitHub refuses it if the pull request
+changed in the meantime. You need write access to the repository.
+
+The other counts
 open the matching page in the browser. `n/a` means the
 section could not be fetched. Hover over it to see why: usually the feature
 is not enabled or you lack the access it needs. Security alerts generally
