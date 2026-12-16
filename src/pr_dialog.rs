@@ -6,6 +6,7 @@ use eframe::egui::{self, Color32, RichText};
 use egui_extras::{Column, TableBuilder};
 
 use crate::model::{PullRequest, RepoEntry, parse_utc_timestamp};
+use crate::stack::{self, StackContext, StackInfo};
 
 const RED: Color32 = Color32::from_rgb(220, 60, 60);
 const ORANGE: Color32 = Color32::from_rgb(230, 140, 40);
@@ -20,17 +21,24 @@ pub struct PrDialog {
     /// Error of the last refresh when an earlier list is still shown.
     refresh_error: Option<String>,
     pub loading: bool,
+    /// `prs` holds the first pages of a load that is still running.
+    partial: bool,
     fetched_at: Option<SystemTime>,
     filter: String,
     hide_drafts: bool,
+    /// Stack position of each PR in `prs`.
+    stacks: Vec<StackInfo>,
+    /// Show stacked PRs under the PR they are based on.
+    group_stacks: bool,
+    stacks_only: bool,
 }
 
 /// What the dialog asks the app to do after drawing.
 pub enum DialogAction {
     None,
     Refresh,
-    /// Show the diff of this pull request.
-    OpenDiff(PullRequest),
+    /// Show the diff of this pull request (with its stack, if it is stacked).
+    OpenDiff(PullRequest, Option<StackContext>),
 }
 
 impl PrDialog {
@@ -41,17 +49,33 @@ impl PrDialog {
             prs: None,
             refresh_error: None,
             loading: false,
+            partial: false,
             fetched_at: None,
             filter: String::new(),
             hide_drafts: false,
+            stacks: Vec::new(),
+            group_stacks: true,
+            stacks_only: false,
+        }
+    }
+
+    /// Show the pull requests loaded so far; more pages are on the way.
+    pub fn set_partial(&mut self, prs: Vec<PullRequest>) {
+        // On a refresh, keep the complete old list until the new one is done.
+        if matches!(self.prs, None | Some(Err(_))) || self.partial {
+            self.stacks = stack::compute(&prs);
+            self.prs = Some(Ok(prs));
+            self.partial = true;
         }
     }
 
     pub fn set_result(&mut self, result: Result<Vec<PullRequest>, String>) {
+        self.partial = false;
         self.loading = false;
         self.fetched_at = Some(SystemTime::now());
         match result {
             Ok(prs) => {
+                self.stacks = stack::compute(&prs);
                 self.prs = Some(Ok(prs));
                 self.refresh_error = None;
             }
@@ -61,8 +85,11 @@ impl PrDialog {
         }
     }
 
-    fn matches(&self, pr: &PullRequest) -> bool {
+    fn matches(&self, pr: &PullRequest, stack: &StackInfo) -> bool {
         if self.hide_drafts && pr.is_draft {
+            return false;
+        }
+        if self.stacks_only && !stack.is_stacked() {
             return false;
         }
         let f = self.filter.trim().to_lowercase();
@@ -95,6 +122,11 @@ impl PrDialog {
                             .desired_width(260.0),
                     );
                     ui.checkbox(&mut self.hide_drafts, "Hide drafts");
+                    ui.checkbox(&mut self.group_stacks, "Group stacks")
+                        .on_hover_text(
+                            "Show pull requests based on another pull request's branch below it",
+                        );
+                    ui.checkbox(&mut self.stacks_only, "Stacks only");
                     if ui
                         .add_enabled(!self.loading, egui::Button::new("⟳ Refresh"))
                         .clicked()
@@ -126,15 +158,39 @@ impl PrDialog {
                         ui.colored_label(RED, format!("Could not load pull requests: {e}"));
                     }
                     Some(Ok(prs)) => {
-                        let shown: Vec<&PullRequest> =
-                            prs.iter().filter(|p| self.matches(p)).collect();
-                        ui.weak(format!(
-                            "{} open, {} shown, most recently updated first",
-                            prs.len(),
-                            shown.len()
-                        ));
-                        if let Some(pr) = pr_table(ui, &key, &shown) {
-                            action = DialogAction::OpenDiff(pr);
+                        let order: Vec<usize> = if self.group_stacks {
+                            stack::grouped_order(&self.stacks)
+                        } else {
+                            (0..prs.len()).collect()
+                        };
+                        let shown: Vec<usize> = order
+                            .into_iter()
+                            .filter(|&i| self.matches(&prs[i], &self.stacks[i]))
+                            .collect();
+                        let stacked = self.stacks.iter().filter(|s| s.is_stacked()).count();
+                        ui.horizontal(|ui| {
+                            ui.weak(format!(
+                                "{} open, {} shown, {} in stacks; most recently updated first",
+                                prs.len(),
+                                shown.len(),
+                                stacked
+                            ));
+                            if self.partial {
+                                ui.spinner();
+                                ui.weak("loading more…");
+                            }
+                        });
+                        let table = PrTable {
+                            prs,
+                            stacks: &self.stacks,
+                            rows: &shown,
+                            indent: self.group_stacks,
+                        };
+                        if let Some(i) = table.show(ui, &key) {
+                            action = DialogAction::OpenDiff(
+                                prs[i].clone(),
+                                stack::context(prs, &self.stacks, i),
+                            );
                         }
                     }
                 }
@@ -144,14 +200,25 @@ impl PrDialog {
     }
 }
 
-/// Draws the table; returns the pull request whose title was clicked.
-fn pr_table(ui: &mut egui::Ui, key: &str, prs: &[&PullRequest]) -> Option<PullRequest> {
-    let mut clicked = None;
-    let now = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    TableBuilder::new(ui)
+struct PrTable<'a> {
+    prs: &'a [PullRequest],
+    stacks: &'a [StackInfo],
+    /// Indices into `prs`, in display order.
+    rows: &'a [usize],
+    /// Indent stacked PRs by their depth.
+    indent: bool,
+}
+
+impl PrTable<'_> {
+    /// Draws the table; returns the index of the pull request whose title was clicked.
+    fn show(&self, ui: &mut egui::Ui, key: &str) -> Option<usize> {
+        let (prs, stacks) = (self.prs, self.stacks);
+        let mut clicked = None;
+        let now = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        TableBuilder::new(ui)
         .id_salt(("pr-table", key))
         .striped(true)
         .resizable(true)
@@ -159,6 +226,7 @@ fn pr_table(ui: &mut egui::Ui, key: &str, prs: &[&PullRequest]) -> Option<PullRe
         .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
         .column(Column::initial(60.0))
         .column(Column::initial(380.0).at_least(150.0).clip(true))
+        .column(Column::initial(90.0).clip(true))
         .column(Column::initial(110.0).clip(true))
         .column(Column::initial(170.0).clip(true))
         .column(Column::initial(80.0))
@@ -169,6 +237,10 @@ fn pr_table(ui: &mut egui::Ui, key: &str, prs: &[&PullRequest]) -> Option<PullRe
             for (title, tip) in [
                 ("#", "Click to open the pull request on GitHub"),
                 ("Title", "Click to show the diff; labels follow the title"),
+                (
+                    "Stack",
+                    "\"on #N\": based on pull request #N's branch; \"base of N\": N pull requests build on this one",
+                ),
                 ("Author", ""),
                 ("Review", "Review decision and requested reviewers"),
                 ("Checks", "Combined CI status of the latest commit"),
@@ -185,23 +257,30 @@ fn pr_table(ui: &mut egui::Ui, key: &str, prs: &[&PullRequest]) -> Option<PullRe
             }
         })
         .body(|body| {
-            body.rows(24.0, prs.len(), |mut row| {
-                let pr = prs[row.index()];
+            body.rows(24.0, self.rows.len(), |mut row| {
+                let i = self.rows[row.index()];
+                let pr = &prs[i];
+                let st = &stacks[i];
                 row.col(|ui| {
                     ui.hyperlink_to(format!("#{}", pr.number), &pr.url);
                 });
                 row.col(|ui| {
+                    if self.indent && st.depth > 0 {
+                        ui.add_space(16.0 * (st.depth - 1) as f32);
+                        ui.weak("↳");
+                    }
                     let mut title = RichText::new(&pr.title);
                     if pr.is_draft {
                         title = title.weak();
                     }
                     if ui.link(title).on_hover_text("Show the diff").clicked() {
-                        clicked = Some(pr.clone());
+                        clicked = Some(i);
                     }
                     for (name, color) in &pr.labels {
                         label_chip(ui, name, color);
                     }
                 });
+                row.col(|ui| self.stack_cell(ui, i));
                 row.col(|ui| {
                     ui.label(&pr.author);
                 });
@@ -234,7 +313,39 @@ fn pr_table(ui: &mut egui::Ui, key: &str, prs: &[&PullRequest]) -> Option<PullRe
                 });
             });
         });
-    clicked
+        clicked
+    }
+
+    fn stack_cell(&self, ui: &mut egui::Ui, i: usize) {
+        let (prs, st) = (self.prs, &self.stacks[i]);
+        if !st.is_stacked() {
+            ui.weak("—");
+            return;
+        }
+        let r = match st.parent {
+            Some(p) => ui.label(format!("on #{}", prs[p].number)),
+            None => ui.label(format!("base of {}", st.children.len())),
+        };
+        // The chain from the target branch up to this PR, then what builds on it.
+        let chain = stack::chain(self.stacks, i);
+        let mut tip = format!("{}", prs[st.root].base_ref);
+        for c in chain {
+            tip.push_str(&format!(" ← #{}", prs[c].number));
+        }
+        tip.push_str(&format!(
+            "\nStack of {} pull requests; merge from the bottom up.",
+            stack::stack_size(self.stacks, i)
+        ));
+        if !st.children.is_empty() {
+            let kids: Vec<String> = st
+                .children
+                .iter()
+                .map(|&c| format!("#{}", prs[c].number))
+                .collect();
+            tip.push_str(&format!("\nBased on this one: {}", kids.join(", ")));
+        }
+        r.on_hover_text(tip);
+    }
 }
 
 fn review_cell(ui: &mut egui::Ui, pr: &PullRequest) {

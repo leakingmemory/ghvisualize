@@ -6,6 +6,7 @@ use eframe::egui::{self, Color32, FontId, RichText, Sense, TextStyle, text::Layo
 
 use crate::diff::{Diff, FileDiff, FileStatus, LineKind};
 use crate::model::{PullRequest, RepoEntry};
+use crate::stack::StackContext;
 
 const GREEN: Color32 = Color32::from_rgb(60, 170, 80);
 const RED: Color32 = Color32::from_rgb(220, 60, 60);
@@ -24,6 +25,10 @@ enum Row {
 pub struct DiffWindow {
     pub repo: RepoEntry,
     pub pr: PullRequest,
+    /// Set when the PR is based on another PR's branch.
+    pub stack: Option<StackContext>,
+    /// Diff the whole stack (from the bottom PR's base) instead of this PR alone.
+    pub whole_stack: bool,
     pub open: bool,
     pub loading: bool,
     diff: Option<Result<Diff, String>>,
@@ -42,10 +47,12 @@ pub enum DiffAction {
 }
 
 impl DiffWindow {
-    pub fn new(repo: RepoEntry, pr: PullRequest) -> Self {
+    pub fn new(repo: RepoEntry, pr: PullRequest, stack: Option<StackContext>) -> Self {
         Self {
             repo,
             pr,
+            stack,
+            whole_stack: false,
             open: true,
             loading: false,
             diff: None,
@@ -169,8 +176,45 @@ impl DiffWindow {
     }
 
     fn toolbar(&mut self, ui: &mut egui::Ui, action: &mut DiffAction) {
+        if let Some(stack) = &self.stack {
+            let chain: Vec<String> = stack.chain.iter().map(|n| format!("#{n}")).collect();
+            let mut whole = self.whole_stack;
+            ui.horizontal(|ui| {
+                ui.label("Stacked:").on_hover_text(format!(
+                    "{} ← {}",
+                    stack.root_base_ref,
+                    chain.join(" ← ")
+                ));
+                ui.radio_value(
+                    &mut whole,
+                    false,
+                    format!("this PR only (vs #{})", stack.parent_number),
+                )
+                .on_hover_text(
+                    "The changes this pull request adds on top of the one it is based on",
+                );
+                ui.radio_value(
+                    &mut whole,
+                    true,
+                    format!("whole stack (vs {})", stack.root_base_ref),
+                )
+                .on_hover_text(format!(
+                    "Everything {} brings into {} together",
+                    chain.join(" + "),
+                    stack.root_base_ref
+                ));
+            });
+            if whole != self.whole_stack && !self.loading {
+                self.whole_stack = whole;
+                *action = DiffAction::Refresh;
+            }
+        }
         ui.horizontal(|ui| {
-            ui.label(RichText::new(&self.pr.base_ref).monospace())
+            let base = match (&self.stack, self.whole_stack) {
+                (Some(s), true) => &s.root_base_ref,
+                _ => &self.pr.base_ref,
+            };
+            ui.label(RichText::new(base).monospace())
                 .on_hover_text("base branch");
             ui.label("←");
             ui.label(RichText::new(&self.pr.head_ref).monospace())

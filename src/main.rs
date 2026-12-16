@@ -9,6 +9,7 @@ mod diff;
 mod diff_window;
 mod model;
 mod pr_dialog;
+mod stack;
 
 /// Desktop file id of the running package: `<id>.desktop` in Flatpak,
 /// `<snap>_<app>.desktop` in a snap, `ghvisualize.desktop` otherwise.

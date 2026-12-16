@@ -41,7 +41,16 @@ removed lines highlighted. GitHub's API refuses diffs that are too large (over
 300 files or 20000 lines); those are computed in the local clone instead with
 `git diff base...head`, after fetching the PR head (`refs/pull/N/head`) and base
 branch from the matching remote if they are missing. That fetch writes no refs
-and no `FETCH_HEAD`; it only adds objects. PR numbers link to GitHub. The other counts
+and no `FETCH_HEAD`; it only adds objects. PR numbers link to GitHub.
+
+Stacked pull requests (a PR whose base branch is another open PR's branch, as
+made by Graphite, spr, `git town` and the like) are recognised: "Group stacks"
+shows each PR indented under the one it builds on, the Stack column says
+"on #N" or "base of N" (hover for the whole chain), and "Stacks only" hides
+the rest. The diff of a stacked PR can show either this PR alone (against
+the PR below it, as on GitHub) or the whole stack against the branch the
+bottom PR targets. Big repositories load page by page, with the list
+filling in as pages arrive. The other counts
 open the matching page in the browser. `n/a` means the
 section could not be fetched. Hover over it to see why: usually the feature
 is not enabled or you lack the access it needs. Security alerts generally

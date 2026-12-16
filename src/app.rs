@@ -21,6 +21,8 @@ enum Msg {
     PickerClosed,
     /// Open pull requests fetched for the dialog of the repo with this key.
     PullRequests(String, Result<Vec<PullRequest>, String>),
+    /// Pull requests loaded so far while more pages are coming.
+    PullRequestsPartial(String, Vec<PullRequest>),
     /// Parsed diff for the diff window with this key (see `diff_key`).
     /// The note says where the diff came from when not from GitHub.
     PullRequestDiff(String, Result<(crate::diff::Diff, Option<String>), String>),
@@ -164,6 +166,11 @@ impl App {
                         w.set_result(result);
                     }
                 }
+                Msg::PullRequestsPartial(key, prs) => {
+                    if let Some(d) = self.pr_dialogs.iter_mut().find(|d| d.repo.key() == key) {
+                        d.set_partial(prs);
+                    }
+                }
                 Msg::PullRequests(key, result) => {
                     if let Some(d) = self.pr_dialogs.iter_mut().find(|d| d.repo.key() == key) {
                         d.set_result(result);
@@ -226,8 +233,13 @@ impl App {
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let result = backend::fetch_pull_requests(&repo).map_err(|e| format!("{e:#}"));
-            let _ = tx.send(Msg::PullRequests(repo.key().to_string(), result));
+            let key = repo.key().to_string();
+            let result = backend::fetch_pull_requests_paged(&repo, |sofar| {
+                let _ = tx.send(Msg::PullRequestsPartial(key.clone(), sofar.to_vec()));
+                ctx.request_repaint();
+            })
+            .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(Msg::PullRequests(key, result));
             ctx.request_repaint();
         });
     }
@@ -240,9 +252,9 @@ impl App {
             match self.pr_dialogs[idx].show(ctx) {
                 DialogAction::None => {}
                 DialogAction::Refresh => self.fetch_pull_requests(idx, ctx),
-                DialogAction::OpenDiff(pr) => {
+                DialogAction::OpenDiff(pr, stack) => {
                     let repo = self.pr_dialogs[idx].repo.clone();
-                    self.open_diff(repo, pr, ctx);
+                    self.open_diff(repo, pr, stack, ctx);
                 }
             }
         }
@@ -255,7 +267,13 @@ impl App {
     }
 
     /// Show the diff window of a pull request, loading the diff if it is new.
-    fn open_diff(&mut self, repo: RepoEntry, pr: PullRequest, ctx: &egui::Context) {
+    fn open_diff(
+        &mut self,
+        repo: RepoEntry,
+        pr: PullRequest,
+        stack: Option<crate::stack::StackContext>,
+        ctx: &egui::Context,
+    ) {
         let key = diff_key(&repo, pr.number);
         if let Some(w) = self.diff_windows.iter_mut().find(|w| w.key() == key) {
             // Already open: bring it to the front.
@@ -264,9 +282,13 @@ impl App {
                 egui::Id::unique(("pr-diff", key)),
             ));
             w.pr = pr;
+            if stack.is_none() {
+                w.whole_stack = false;
+            }
+            w.stack = stack;
             return;
         }
-        self.diff_windows.push(DiffWindow::new(repo, pr));
+        self.diff_windows.push(DiffWindow::new(repo, pr, stack));
         self.fetch_diff(self.diff_windows.len() - 1, ctx);
     }
 
@@ -277,10 +299,15 @@ impl App {
         }
         w.loading = true;
         let (repo, pr, key) = (w.repo.clone(), w.pr.clone(), w.key());
+        let whole_stack = w.stack.clone().filter(|_| w.whole_stack);
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let result = backend::pull_request_diff(&repo, &pr)
+            let result = match &whole_stack {
+                Some(s) => backend::stack_diff(&repo, &pr, &s.root_base_ref, &s.root_base_oid),
+                None => backend::pull_request_diff(&repo, &pr),
+            };
+            let result = result
                 .map(|(text, note)| (crate::diff::parse(&text), note))
                 .map_err(|e| format!("{e:#}"));
             let _ = tx.send(Msg::PullRequestDiff(key, result));

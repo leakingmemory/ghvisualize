@@ -123,6 +123,8 @@ pub struct PullRequest {
     /// Commit ids of the head and base branch tips.
     pub head_oid: String,
     pub base_oid: String,
+    /// The head branch is in a fork.
+    pub is_cross_repository: bool,
     pub base_ref: String,
     /// RFC 3339 timestamps as returned by the API.
     pub created_at: String,

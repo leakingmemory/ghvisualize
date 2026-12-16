@@ -149,13 +149,14 @@ query($owner: String!, $name: String!, $cursor: String) {
 const PULL_REQUESTS_QUERY: &str = r#"
 query($owner: String!, $name: String!, $cursor: String) {
   repository(owner: $owner, name: $name) {
-    pullRequests(states: OPEN, first: 50, after: $cursor,
+    pullRequests(states: OPEN, first: PAGE_SIZE, after: $cursor,
                  orderBy: {field: UPDATED_AT, direction: DESC}) {
       pageInfo { hasNextPage endCursor }
       nodes {
         number title url isDraft reviewDecision mergeable
         author { login }
-        headRefName baseRefName headRefOid baseRefOid createdAt updatedAt
+        headRefName baseRefName headRefOid baseRefOid isCrossRepository
+        createdAt updatedAt
         additions deletions changedFiles
         comments { totalCount }
         labels(first: 10) { nodes { name color } }
@@ -173,8 +174,12 @@ query($owner: String!, $name: String!, $cursor: String) {
   }
 }"#;
 
-/// Upper bound on how many open PRs the dialog loads (pages of 50).
+/// Upper bound on how many open PRs the dialog loads.
 const MAX_PULL_REQUESTS: usize = 1000;
+/// PRs per GraphQL page. The query is heavy (labels, reviewers, CI status):
+/// 50 per page takes ~6 s on busy repositories and sometimes runs into
+/// GitHub's timeout (HTTP 502); 25 takes about half that.
+const PR_PAGE_SIZE: usize = 25;
 
 fn graphql(repo: &RepoEntry, query: &str, cursor: Option<&str>) -> Result<Value> {
     let q = format!("query={query}");
@@ -244,11 +249,35 @@ fn fetch_issues_and_prs(repo: &RepoEntry) -> (Section<IssueSummary>, Section<PrS
 
 /// Fetch the open pull requests of a repository, most recently updated first.
 /// Blocking; call from a worker thread.
+#[cfg(test)]
 pub fn fetch_pull_requests(repo: &RepoEntry) -> Result<Vec<PullRequest>> {
+    fetch_pull_requests_paged(repo, |_| {})
+}
+
+/// Like [`fetch_pull_requests`], calling `on_page` with everything loaded so
+/// far after each page except the last, so a UI can show partial results.
+pub fn fetch_pull_requests_paged(
+    repo: &RepoEntry,
+    mut on_page: impl FnMut(&[PullRequest]),
+) -> Result<Vec<PullRequest>> {
     let mut prs = Vec::new();
     let mut cursor: Option<String> = None;
+    let mut page_size = PR_PAGE_SIZE;
+    let mut retries = 0;
     loop {
-        let v = graphql(repo, PULL_REQUESTS_QUERY, cursor.as_deref())?;
+        let query = PULL_REQUESTS_QUERY.replace("PAGE_SIZE", &page_size.to_string());
+        let v = match graphql(repo, &query, cursor.as_deref()) {
+            Ok(v) => v,
+            // GitHub gives up on slow GraphQL queries with 502/504: retry the
+            // same page with fewer PRs.
+            Err(e) if is_timeout(&e.to_string()) && retries < 3 => {
+                retries += 1;
+                page_size = (page_size / 2).max(5);
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        retries = 0;
         let conn = &v["data"]["repository"]["pullRequests"];
         if conn.is_null() {
             bail!("repository not found or not accessible");
@@ -257,10 +286,17 @@ pub fn fetch_pull_requests(repo: &RepoEntry) -> Result<Vec<PullRequest>> {
         let page = &conn["pageInfo"];
         if page["hasNextPage"].as_bool() == Some(true) && prs.len() < MAX_PULL_REQUESTS {
             cursor = page["endCursor"].as_str().map(String::from);
+            on_page(&prs);
         } else {
             return Ok(prs);
         }
     }
+}
+
+fn is_timeout(err: &str) -> bool {
+    ["HTTP 502", "HTTP 503", "HTTP 504", "timed out", "timeout"]
+        .iter()
+        .any(|m| err.contains(m))
 }
 
 /// The diff of a pull request, from GitHub or, when GitHub refuses it as too
@@ -270,7 +306,51 @@ pub fn pull_request_diff(repo: &RepoEntry, pr: &PullRequest) -> Result<(String, 
     match fetch_pull_request_diff(repo, pr.number) {
         Ok(text) => Ok((text, None)),
         Err(e) if is_diff_refused(&e.to_string()) => {
-            let text = local_pull_request_diff(repo, pr).with_context(|| {
+            let text = local_diff(repo, pr, &pr.base_ref, &pr.base_oid).with_context(|| {
+                format!("GitHub refused the diff ({e}), and diffing locally failed")
+            })?;
+            Ok((
+                text,
+                Some(format!(
+                    "Computed locally in {}: GitHub refuses diffs this large.",
+                    repo.path
+                )),
+            ))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// The combined diff of a stacked pull request and everything below it:
+/// `base_oid...pr.head_oid`, where `base_ref`/`base_oid` is the branch the
+/// bottom of the stack targets. Uses GitHub's compare API, and the local clone
+/// when GitHub refuses the diff as too large. Blocking.
+pub fn stack_diff(
+    repo: &RepoEntry,
+    pr: &PullRequest,
+    base_ref: &str,
+    base_oid: &str,
+) -> Result<(String, Option<String>)> {
+    if pr.head_oid.is_empty() || base_oid.is_empty() {
+        bail!("the pull request's commits are unknown; refresh the list");
+    }
+    let path = format!(
+        "repos/{}/{}/compare/{}...{}",
+        repo.owner, repo.name, base_oid, pr.head_oid
+    );
+    let mut c = gh(&repo.host);
+    c.args([
+        "api",
+        "--hostname",
+        &repo.host,
+        "-H",
+        "Accept: application/vnd.github.diff",
+        &path,
+    ]);
+    match run(&mut c) {
+        Ok(text) => Ok((text, None)),
+        Err(e) if is_diff_refused(&e.to_string()) => {
+            let text = local_diff(repo, pr, base_ref, base_oid).with_context(|| {
                 format!("GitHub refused the diff ({e}), and diffing locally failed")
             })?;
             Ok((
@@ -322,15 +402,22 @@ fn has_commit(path: &str, oid: &str) -> bool {
 /// The fetch writes no refs and no FETCH_HEAD (`--refmap=` turns off the
 /// opportunistic remote-tracking update); it only adds objects, which git's
 /// normal gc can prune again.
-fn local_pull_request_diff(repo: &RepoEntry, pr: &PullRequest) -> Result<String> {
-    if pr.head_oid.is_empty() || pr.base_oid.is_empty() {
+/// `base_oid` is the tip of branch `base_ref` (the PR's own base, or for a
+/// whole-stack diff the base of the bottom PR).
+fn local_diff(
+    repo: &RepoEntry,
+    pr: &PullRequest,
+    base_ref: &str,
+    base_oid: &str,
+) -> Result<String> {
+    if pr.head_oid.is_empty() || base_oid.is_empty() {
         bail!("the pull request's commits are unknown; refresh the list");
     }
     let path = repo.path.as_str();
-    if !(has_commit(path, &pr.head_oid) && has_commit(path, &pr.base_oid)) {
+    if !(has_commit(path, &pr.head_oid) && has_commit(path, base_oid)) {
         let remote = find_remote(repo)?;
         let head_ref = format!("refs/pull/{}/head", pr.number);
-        let base_ref = format!("refs/heads/{}", pr.base_ref);
+        let base_ref = format!("refs/heads/{base_ref}");
         run(git().args([
             "-C",
             path,
@@ -344,7 +431,7 @@ fn local_pull_request_diff(repo: &RepoEntry, pr: &PullRequest) -> Result<String>
             &base_ref,
         ]))
         .context("git fetch failed")?;
-        if !(has_commit(path, &pr.head_oid) && has_commit(path, &pr.base_oid)) {
+        if !(has_commit(path, &pr.head_oid) && has_commit(path, base_oid)) {
             bail!("the pull request changed on GitHub since the list was loaded; refresh it");
         }
     }
@@ -361,7 +448,7 @@ fn local_pull_request_diff(repo: &RepoEntry, pr: &PullRequest) -> Result<String>
         "--find-renames",
         "--src-prefix=a/",
         "--dst-prefix=b/",
-        &format!("{}...{}", pr.base_oid, pr.head_oid),
+        &format!("{}...{}", base_oid, pr.head_oid),
     ]))
 }
 
@@ -399,6 +486,7 @@ fn parse_pull_requests(nodes: &Value) -> Vec<PullRequest> {
             head_ref: s(&p["headRefName"]),
             head_oid: s(&p["headRefOid"]),
             base_oid: s(&p["baseRefOid"]),
+            is_cross_repository: p["isCrossRepository"].as_bool().unwrap_or(false),
             base_ref: s(&p["baseRefName"]),
             created_at: s(&p["createdAt"]),
             updated_at: s(&p["updatedAt"]),
@@ -615,6 +703,15 @@ mod tests {
     }
 
     #[test]
+    fn recognises_timeouts() {
+        assert!(is_timeout("gh: HTTP 502"));
+        assert!(is_timeout(
+            "We couldn't respond to your request in time (timeout)"
+        ));
+        assert!(!is_timeout("HTTP 401: Bad credentials"));
+    }
+
+    #[test]
     fn recognises_refused_diffs() {
         assert!(is_diff_refused(
             "Sorry, the diff exceeded the maximum number of files (300). (HTTP 406)"
@@ -648,6 +745,63 @@ mod tests {
 
 #[cfg(test)]
 mod live {
+    /// REPO_DIR: a clone of a repository with stacked PRs (e.g. astral-sh/uv).
+    #[test]
+    #[ignore]
+    fn live_stacks() {
+        let dir = std::env::var("REPO_DIR").unwrap();
+        let r = super::resolve_clone(std::path::Path::new(&dir)).unwrap();
+        let prs = super::fetch_pull_requests(&r).unwrap();
+        let info = crate::stack::compute(&prs);
+        let stacked: Vec<usize> = (0..prs.len()).filter(|&i| info[i].is_stacked()).collect();
+        println!("{} open PRs, {} in stacks", prs.len(), stacked.len());
+        for &i in stacked.iter().filter(|&&i| info[i].depth >= 2).take(3) {
+            let chain: Vec<String> = crate::stack::chain(&info, i)
+                .iter()
+                .map(|&c| format!("#{}", prs[c].number))
+                .collect();
+            println!("  {} <- {}", prs[info[i].root].base_ref, chain.join(" <- "));
+        }
+        // The deepest stacked PR: whole-stack diff from GitHub vs computed locally.
+        let i = *stacked.iter().max_by_key(|&&i| info[i].depth).unwrap();
+        let ctx = crate::stack::context(&prs, &info, i).unwrap();
+        let pr = &prs[i];
+        let this = crate::diff::parse(&super::pull_request_diff(&r, pr).unwrap().0);
+        let (text, note) =
+            super::stack_diff(&r, pr, &ctx.root_base_ref, &ctx.root_base_oid).unwrap();
+        let whole = crate::diff::parse(&text);
+        println!(
+            "#{} (depth {}): this PR {} files +{} -{}; whole stack {} files +{} -{} {:?}",
+            pr.number,
+            info[i].depth,
+            this.files.len(),
+            this.additions(),
+            this.deletions(),
+            whole.files.len(),
+            whole.additions(),
+            whole.deletions(),
+            note
+        );
+        let local = crate::diff::parse(
+            &super::local_diff(&r, pr, &ctx.root_base_ref, &ctx.root_base_oid).unwrap(),
+        );
+        let summary = |d: &crate::diff::Diff| {
+            let mut v: Vec<(String, u32, u32)> = d
+                .files
+                .iter()
+                .map(|f| (f.path().to_string(), f.additions(), f.deletions()))
+                .collect();
+            v.sort();
+            v
+        };
+        assert_eq!(
+            summary(&whole),
+            summary(&local),
+            "GitHub and local whole-stack diffs differ"
+        );
+        println!("local whole-stack diff matches GitHub's");
+    }
+
     #[test]
     #[ignore]
     fn live_fetch() {
