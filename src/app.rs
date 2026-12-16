@@ -1,13 +1,13 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui::{self, Color32, Key, KeyboardShortcut, Modifiers, RichText};
 use egui_extras::{Column, TableBuilder};
 
 use crate::backend;
-use crate::config::{config_path, Config};
+use crate::config::{Config, config_path};
 use crate::model::*;
 
 enum Msg {
@@ -129,7 +129,11 @@ impl App {
                     let Some(idx) = self.config.repos.iter().position(|r| r.key() == key) else {
                         continue; // removed meanwhile
                     };
-                    if let Some(new) = status.resolved.as_ref().filter(|n| **n != self.config.repos[idx]) {
+                    if let Some(new) = status
+                        .resolved
+                        .as_ref()
+                        .filter(|n| **n != self.config.repos[idx])
+                    {
                         // Remote changed in the clone; key stays the same since it is the path.
                         if new.path == key {
                             self.config.repos[idx] = new.clone();
@@ -201,16 +205,19 @@ impl App {
         let ctx = ui.ctx().clone();
         egui::MenuBar::new().ui(ui, |ui| {
             ui.menu_button("File", |ui| {
-                let add = egui::Button::new("Add repository…").shortcut_text(ctx.format_shortcut(&ADD_SHORTCUT));
+                let add = egui::Button::new("Add repository…")
+                    .shortcut_text(ctx.format_shortcut(&ADD_SHORTCUT));
                 if ui.add_enabled(!self.picker_open, add).clicked() {
                     self.open_picker(&ctx);
                 }
-                let refresh = egui::Button::new("Refresh all").shortcut_text(ctx.format_shortcut(&REFRESH_SHORTCUT));
+                let refresh = egui::Button::new("Refresh all")
+                    .shortcut_text(ctx.format_shortcut(&REFRESH_SHORTCUT));
                 if ui.add(refresh).clicked() {
                     self.refresh_all(&ctx);
                 }
                 ui.separator();
-                let quit = egui::Button::new("Quit").shortcut_text(ctx.format_shortcut(&QUIT_SHORTCUT));
+                let quit =
+                    egui::Button::new("Quit").shortcut_text(ctx.format_shortcut(&QUIT_SHORTCUT));
                 if ui.add(quit).clicked() {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
@@ -220,13 +227,19 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.label("Auto refresh every");
                     changed |= ui
-                        .add(egui::DragValue::new(&mut self.config.refresh_minutes).range(0..=1440).suffix(" min"))
+                        .add(
+                            egui::DragValue::new(&mut self.config.refresh_minutes)
+                                .range(0..=1440)
+                                .suffix(" min"),
+                        )
                         .on_hover_text("0 disables automatic refresh")
                         .changed();
                 });
                 changed |= ui
                     .checkbox(&mut self.config.git_fetch, "Run git fetch on refresh")
-                    .on_hover_text("Updates ahead/behind counts; contacts the remote for every clone")
+                    .on_hover_text(
+                        "Updates ahead/behind counts; contacts the remote for every clone",
+                    )
                     .changed();
                 if changed {
                     self.save();
@@ -269,10 +282,19 @@ impl App {
 
         let headers = [
             ("Repository", "Remote repository; hover for the local path"),
-            ("Local clone", "Branch, uncommitted files, ahead/behind upstream"),
+            (
+                "Local clone",
+                "Branch, uncommitted files, ahead/behind upstream",
+            ),
             ("Issues", "Open issues (unassigned)"),
-            ("Pull requests", "Open PRs: draft / approved / changes requested / awaiting review"),
-            ("Dependabot", "Open Dependabot alerts by severity: C critical, H high, M medium, L low"),
+            (
+                "Pull requests",
+                "Open PRs: draft / approved / changes requested / awaiting review",
+            ),
+            (
+                "Dependabot",
+                "Open Dependabot alerts by severity: C critical, H high, M medium, L low",
+            ),
             ("Code scanning", "Open code scanning alerts by severity"),
             ("Secrets", "Open secret scanning alerts"),
             ("Updated", ""),
@@ -413,7 +435,12 @@ fn resolve_dirs(dirs: Vec<PathBuf>, tx: &Sender<Msg>) {
 }
 
 /// Render a section value, an error marker, or a spinner while loading.
-fn section<T>(ui: &mut egui::Ui, v: Option<&Section<T>>, loading: bool, f: impl FnOnce(&mut egui::Ui, &T)) {
+fn section<T>(
+    ui: &mut egui::Ui,
+    v: Option<&Section<T>>,
+    loading: bool,
+    f: impl FnOnce(&mut egui::Ui, &T),
+) {
     match v {
         None if loading => {
             ui.spinner();
@@ -501,7 +528,10 @@ impl eframe::App for App {
                     ui.add_space(ui.available_height() / 3.0);
                     ui.weak("No repositories monitored yet.");
                     ui.add_space(8.0);
-                    if ui.add_enabled(!self.picker_open, egui::Button::new("Add repository…")).clicked() {
+                    if ui
+                        .add_enabled(!self.picker_open, egui::Button::new("Add repository…"))
+                        .clicked()
+                    {
                         self.open_picker(ctx);
                     }
                     ui.add_space(4.0);
@@ -514,7 +544,10 @@ impl eframe::App for App {
 
         // Highlight the window while folders are being dragged over it.
         if ctx.input(|i| !i.raw.hovered_files.is_empty()) {
-            let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("drop")));
+            let painter = ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                egui::Id::unique("drop"),
+            ));
             let rect = ctx.content_rect();
             painter.rect_filled(rect, 0.0, Color32::from_black_alpha(160));
             painter.text(

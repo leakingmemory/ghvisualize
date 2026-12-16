@@ -3,7 +3,7 @@
 use std::path::Path;
 use std::process::Command;
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{Context, Result, anyhow, bail};
 use serde_json::Value;
 
 use crate::model::*;
@@ -108,12 +108,20 @@ pub fn resolve_clone(dir: &Path) -> Result<RepoEntry> {
     let top = git(&["rev-parse", "--show-toplevel"]).context("not a git repository")?;
     let remote_url = git(&["remote", "get-url", "origin"]).or_else(|_| -> Result<String> {
         let remotes = git(&["remote"])?;
-        let first = remotes.lines().next().ok_or_else(|| anyhow!("repository has no remotes"))?;
+        let first = remotes
+            .lines()
+            .next()
+            .ok_or_else(|| anyhow!("repository has no remotes"))?;
         git(&["remote", "get-url", first])
     })?;
     let (host, owner, name) = parse_remote_url(&remote_url)
         .ok_or_else(|| anyhow!("cannot parse remote URL {}", remote_url.trim()))?;
-    Ok(RepoEntry { path: top.trim().to_string(), host, owner, name })
+    Ok(RepoEntry {
+        path: top.trim().to_string(),
+        host,
+        owner,
+        name,
+    })
 }
 
 const SUMMARY_QUERY: &str = r#"
@@ -142,14 +150,29 @@ fn graphql(repo: &RepoEntry, query: &str, cursor: Option<&str>) -> Result<Value>
     let q = format!("query={query}");
     let o = format!("owner={}", repo.owner);
     let n = format!("name={}", repo.name);
-    let mut args = vec!["api", "graphql", "--hostname", &repo.host, "-f", &q, "-F", &o, "-F", &n];
+    let mut args = vec![
+        "api",
+        "graphql",
+        "--hostname",
+        &repo.host,
+        "-f",
+        &q,
+        "-F",
+        &o,
+        "-F",
+        &n,
+    ];
     let c;
     if let Some(cur) = cursor {
         c = format!("cursor={cur}");
         args.extend(["-f", &c]);
     }
     let v = gh_json(&repo.host, &args)?;
-    if let Some(errs) = v.get("errors").and_then(|e| e.as_array()).filter(|e| !e.is_empty()) {
+    if let Some(errs) = v
+        .get("errors")
+        .and_then(|e| e.as_array())
+        .filter(|e| !e.is_empty())
+    {
         bail!("{}", errs[0]["message"].as_str().unwrap_or("GraphQL error"));
     }
     Ok(v)
@@ -165,8 +188,14 @@ fn fetch_issues_and_prs(repo: &RepoEntry) -> (Section<IssueSummary>, Section<PrS
     };
     let r = &v["data"]["repository"];
     let count = |x: &Value| x["totalCount"].as_u64().unwrap_or(0) as u32;
-    let issues = IssueSummary { open: count(&r["issues"]), unassigned: count(&r["unassigned"]) };
-    let mut prs = PrSummary { open: count(&r["pullRequests"]), ..Default::default() };
+    let issues = IssueSummary {
+        open: count(&r["issues"]),
+        unassigned: count(&r["unassigned"]),
+    };
+    let mut prs = PrSummary {
+        open: count(&r["pullRequests"]),
+        ..Default::default()
+    };
     for n in r["pullRequests"]["nodes"].as_array().into_iter().flatten() {
         if n["isDraft"].as_bool().unwrap_or(false) {
             prs.draft += 1;
@@ -192,7 +221,11 @@ fn fetch_dependabot(repo: &RepoEntry) -> Section<SeverityCounts> {
             return Err("not accessible".into());
         }
         for n in alerts["nodes"].as_array().into_iter().flatten() {
-            counts.add(n["securityVulnerability"]["severity"].as_str().unwrap_or(""));
+            counts.add(
+                n["securityVulnerability"]["severity"]
+                    .as_str()
+                    .unwrap_or(""),
+            );
         }
         let page = &alerts["pageInfo"];
         if page["hasNextPage"].as_bool() == Some(true) {
@@ -240,7 +273,8 @@ fn short_err(e: anyhow::Error) -> String {
 }
 
 fn fetch_code_scanning(repo: &RepoEntry) -> Section<SeverityCounts> {
-    let alerts = rest_list(repo, "code-scanning/alerts?state=open&per_page=100").map_err(short_err)?;
+    let alerts =
+        rest_list(repo, "code-scanning/alerts?state=open&per_page=100").map_err(short_err)?;
     let mut counts = SeverityCounts::default();
     for a in alerts {
         let rule = &a["rule"];
@@ -302,14 +336,20 @@ pub fn fetch_status(stored: &RepoEntry, fetch_local_clone: bool) -> RepoStatus {
         let local = match local_err {
             Some(e) => Err(e),
             None => {
-                let fetch_err = if fetch_local_clone { git_fetch(&repo.path).err() } else { None };
+                let fetch_err = if fetch_local_clone {
+                    git_fetch(&repo.path).err()
+                } else {
+                    None
+                };
                 fetch_local(&repo.path).and_then(|l| match fetch_err {
                     Some(e) => Err(format!("git fetch failed: {e}")),
                     None => Ok(l),
                 })
             }
         };
-        let (issues, prs) = ip.join().unwrap_or_else(|_| (Err("panic".into()), Err("panic".into())));
+        let (issues, prs) = ip
+            .join()
+            .unwrap_or_else(|_| (Err("panic".into()), Err("panic".into())));
         RepoStatus {
             issues,
             prs,

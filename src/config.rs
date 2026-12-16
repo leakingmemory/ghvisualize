@@ -22,12 +22,17 @@ fn default_interval() -> u32 {
 
 impl Default for Config {
     fn default() -> Self {
-        Self { repos: Vec::new(), refresh_minutes: default_interval(), git_fetch: false }
+        Self {
+            repos: Vec::new(),
+            refresh_minutes: default_interval(),
+            git_fetch: false,
+        }
     }
 }
 
 pub fn config_path() -> Option<PathBuf> {
-    directories::ProjectDirs::from("", "", "ghvisualize").map(|d| d.config_dir().join("config.json"))
+    directories::ProjectDirs::from("", "", "ghvisualize")
+        .map(|d| d.config_dir().join("config.json"))
 }
 
 impl Config {

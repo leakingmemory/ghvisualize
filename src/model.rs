@@ -33,7 +33,10 @@ impl RepoEntry {
     }
 
     pub fn web_url(&self, suffix: &str) -> String {
-        format!("https://{}/{}/{}{}", self.host, self.owner, self.name, suffix)
+        format!(
+            "https://{}/{}/{}{}",
+            self.host, self.owner, self.name, suffix
+        )
     }
 }
 
