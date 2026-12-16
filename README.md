@@ -1,3 +1,5 @@
+<img src="assets/logo.svg" width="96" alt="ghvisualize logo">
+
 # ghvisualize
 
 A small egui desktop app that monitors a set of GitHub / GitHub Enterprise
