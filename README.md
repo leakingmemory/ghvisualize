@@ -37,8 +37,11 @@ requests: title and labels, author, review state and requested reviewers, CI
 status, merge conflicts, branch, size and last update, with a filter and a
 "hide drafts" toggle. Click a PR's title to see its diff in the program: a file
 list (click to jump), collapsible files with old/new line numbers, and added and
-removed lines highlighted. GitHub's API refuses diffs that touch more than 300
-files; those show its error. PR numbers link to GitHub. The other counts
+removed lines highlighted. GitHub's API refuses diffs that are too large (over
+300 files or 20000 lines); those are computed in the local clone instead with
+`git diff base...head`, after fetching the PR head (`refs/pull/N/head`) and base
+branch from the matching remote if they are missing. That fetch writes no refs
+and no `FETCH_HEAD`; it only adds objects. PR numbers link to GitHub. The other counts
 open the matching page in the browser. `n/a` means the
 section could not be fetched. Hover over it to see why: usually the feature
 is not enabled or you lack the access it needs. Security alerts generally

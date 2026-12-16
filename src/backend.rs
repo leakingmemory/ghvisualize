@@ -155,7 +155,7 @@ query($owner: String!, $name: String!, $cursor: String) {
       nodes {
         number title url isDraft reviewDecision mergeable
         author { login }
-        headRefName baseRefName createdAt updatedAt
+        headRefName baseRefName headRefOid baseRefOid createdAt updatedAt
         additions deletions changedFiles
         comments { totalCount }
         labels(first: 10) { nodes { name color } }
@@ -263,8 +263,109 @@ pub fn fetch_pull_requests(repo: &RepoEntry) -> Result<Vec<PullRequest>> {
     }
 }
 
+/// The diff of a pull request, from GitHub or, when GitHub refuses it as too
+/// large, computed in the local clone. The second value says where it came
+/// from when that was not GitHub. Blocking; call from a worker thread.
+pub fn pull_request_diff(repo: &RepoEntry, pr: &PullRequest) -> Result<(String, Option<String>)> {
+    match fetch_pull_request_diff(repo, pr.number) {
+        Ok(text) => Ok((text, None)),
+        Err(e) if is_diff_refused(&e.to_string()) => {
+            let text = local_pull_request_diff(repo, pr).with_context(|| {
+                format!("GitHub refused the diff ({e}), and diffing locally failed")
+            })?;
+            Ok((
+                text,
+                Some(format!(
+                    "Computed locally in {}: GitHub refuses diffs this large.",
+                    repo.path
+                )),
+            ))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// GitHub answers 406 for diffs over its file/line limits ("the diff exceeded
+/// the maximum number of files (300)", "... lines (20000)", "too large").
+fn is_diff_refused(err: &str) -> bool {
+    err.contains("HTTP 406") || err.contains("exceeded the maximum") || err.contains("too large")
+}
+
+/// The name of the clone's remote that points at this GitHub repository.
+fn find_remote(repo: &RepoEntry) -> Result<String> {
+    let remotes = run(git().args(["-C", &repo.path, "remote"]))?;
+    for name in remotes.lines().map(str::trim).filter(|n| !n.is_empty()) {
+        let url = run(git().args(["-C", &repo.path, "remote", "get-url", name]))?;
+        if let Some((host, owner, repo_name)) = parse_remote_url(&url) {
+            if host.eq_ignore_ascii_case(&repo.host)
+                && owner.eq_ignore_ascii_case(&repo.owner)
+                && repo_name.eq_ignore_ascii_case(&repo.name)
+            {
+                return Ok(name.to_string());
+            }
+        }
+    }
+    bail!(
+        "no remote in {} points at {}",
+        repo.path,
+        repo.display_name()
+    )
+}
+
+fn has_commit(path: &str, oid: &str) -> bool {
+    run(git().args(["-C", path, "cat-file", "-e", &format!("{oid}^{{commit}}")])).is_ok()
+}
+
+/// `git diff base...head` of a pull request in the local clone, fetching the
+/// PR head (GitHub's refs/pull/N/head) and base branch first if needed.
+///
+/// The fetch writes no refs and no FETCH_HEAD (`--refmap=` turns off the
+/// opportunistic remote-tracking update); it only adds objects, which git's
+/// normal gc can prune again.
+fn local_pull_request_diff(repo: &RepoEntry, pr: &PullRequest) -> Result<String> {
+    if pr.head_oid.is_empty() || pr.base_oid.is_empty() {
+        bail!("the pull request's commits are unknown; refresh the list");
+    }
+    let path = repo.path.as_str();
+    if !(has_commit(path, &pr.head_oid) && has_commit(path, &pr.base_oid)) {
+        let remote = find_remote(repo)?;
+        let head_ref = format!("refs/pull/{}/head", pr.number);
+        let base_ref = format!("refs/heads/{}", pr.base_ref);
+        run(git().args([
+            "-C",
+            path,
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "--no-write-fetch-head",
+            "--refmap=",
+            &remote,
+            &head_ref,
+            &base_ref,
+        ]))
+        .context("git fetch failed")?;
+        if !(has_commit(path, &pr.head_oid) && has_commit(path, &pr.base_oid)) {
+            bail!("the pull request changed on GitHub since the list was loaded; refresh it");
+        }
+    }
+    // Fixed output format whatever the user's git config says.
+    run(git().args([
+        "-C",
+        path,
+        "-c",
+        "core.quotePath=false",
+        "diff",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--find-renames",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        &format!("{}...{}", pr.base_oid, pr.head_oid),
+    ]))
+}
+
 /// Fetch the unified diff of a pull request (base...head, as GitHub shows it).
-/// Blocking; call from a worker thread.
 pub fn fetch_pull_request_diff(repo: &RepoEntry, number: u64) -> Result<String> {
     let path = format!("repos/{}/{}/pulls/{}", repo.owner, repo.name, number);
     let mut c = gh(&repo.host);
@@ -296,6 +397,8 @@ fn parse_pull_requests(nodes: &Value) -> Vec<PullRequest> {
             review_decision: p["reviewDecision"].as_str().map(String::from),
             mergeable: s(&p["mergeable"]),
             head_ref: s(&p["headRefName"]),
+            head_oid: s(&p["headRefOid"]),
+            base_oid: s(&p["baseRefOid"]),
             base_ref: s(&p["baseRefName"]),
             created_at: s(&p["createdAt"]),
             updated_at: s(&p["updatedAt"]),
@@ -512,6 +615,15 @@ mod tests {
     }
 
     #[test]
+    fn recognises_refused_diffs() {
+        assert!(is_diff_refused(
+            "Sorry, the diff exceeded the maximum number of files (300). (HTTP 406)"
+        ));
+        assert!(is_diff_refused("the diff is too large"));
+        assert!(!is_diff_refused("HTTP 404: Not Found"));
+    }
+
+    #[test]
     fn parses_paginated_output() {
         // Merged pages (current gh) and concatenated pages (gh < 2.48).
         assert_eq!(parse_pages("[1,2,3]").unwrap().len(), 3);
@@ -550,10 +662,15 @@ mod live {
         // Parse every open PR's diff and compare with GitHub's own counts.
         let mut mismatches = 0;
         for p in &prs {
-            let text = match super::fetch_pull_request_diff(&r, p.number) {
-                Ok(t) => t,
+            let text = match super::pull_request_diff(&r, p) {
+                Ok((t, note)) => {
+                    if let Some(n) = note {
+                        println!("#{}: {n}", p.number);
+                    }
+                    t
+                }
                 Err(e) => {
-                    println!("#{}: no diff: {e}", p.number);
+                    println!("#{}: no diff: {e:#}", p.number);
                     continue;
                 }
             };

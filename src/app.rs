@@ -22,7 +22,8 @@ enum Msg {
     /// Open pull requests fetched for the dialog of the repo with this key.
     PullRequests(String, Result<Vec<PullRequest>, String>),
     /// Parsed diff for the diff window with this key (see `diff_key`).
-    PullRequestDiff(String, Result<crate::diff::Diff, String>),
+    /// The note says where the diff came from when not from GitHub.
+    PullRequestDiff(String, Result<(crate::diff::Diff, Option<String>), String>),
 }
 
 const ADD_SHORTCUT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::O);
@@ -275,12 +276,12 @@ impl App {
             return;
         }
         w.loading = true;
-        let (repo, number, key) = (w.repo.clone(), w.pr.number, w.key());
+        let (repo, pr, key) = (w.repo.clone(), w.pr.clone(), w.key());
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let result = backend::fetch_pull_request_diff(&repo, number)
-                .map(|text| crate::diff::parse(&text))
+            let result = backend::pull_request_diff(&repo, &pr)
+                .map(|(text, note)| (crate::diff::parse(&text), note))
                 .map_err(|e| format!("{e:#}"));
             let _ = tx.send(Msg::PullRequestDiff(key, result));
             ctx.request_repaint();

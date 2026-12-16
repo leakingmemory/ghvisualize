@@ -120,6 +120,9 @@ pub struct PullRequest {
     /// MERGEABLE, CONFLICTING or UNKNOWN.
     pub mergeable: String,
     pub head_ref: String,
+    /// Commit ids of the head and base branch tips.
+    pub head_oid: String,
+    pub base_oid: String,
     pub base_ref: String,
     /// RFC 3339 timestamps as returned by the API.
     pub created_at: String,

@@ -27,6 +27,8 @@ pub struct DiffWindow {
     pub open: bool,
     pub loading: bool,
     diff: Option<Result<Diff, String>>,
+    /// Where the diff came from when it was not GitHub.
+    source_note: Option<String>,
     /// Indices of collapsed files.
     collapsed: HashSet<usize>,
     rows: Vec<Row>,
@@ -47,6 +49,7 @@ impl DiffWindow {
             open: true,
             loading: false,
             diff: None,
+            source_note: None,
             collapsed: HashSet::new(),
             rows: Vec::new(),
             scroll_to: None,
@@ -57,7 +60,11 @@ impl DiffWindow {
         diff_key(&self.repo, self.pr.number)
     }
 
-    pub fn set_result(&mut self, result: Result<Diff, String>) {
+    pub fn set_result(&mut self, result: Result<(Diff, Option<String>), String>) {
+        let result = result.map(|(diff, note)| {
+            self.source_note = note;
+            diff
+        });
         self.loading = false;
         self.collapsed.clear();
         self.diff = Some(result);
@@ -133,12 +140,16 @@ impl DiffWindow {
         .collapsible(true)
         .show(ctx, |ui| {
             self.toolbar(ui, &mut action);
+            if let Some(note) = &self.source_note {
+                ui.weak(note);
+            }
             ui.separator();
             match &self.diff {
                 None => {
                     ui.horizontal(|ui| {
                         ui.spinner();
                         ui.label("Loading diff…");
+                        ui.weak("(diffs too large for GitHub are fetched and diffed in the local clone, which can take a while)");
                     });
                 }
                 Some(Err(e)) => {
