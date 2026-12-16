@@ -34,7 +34,11 @@ impl Config {
     pub fn load() -> Self {
         config_path()
             .and_then(|p| std::fs::read_to_string(p).ok())
-            .and_then(|s| serde_json::from_str(&s).ok())
+            .and_then(|s| serde_json::from_str::<Config>(&s).ok())
+            .map(|mut c| {
+                c.repos.retain(|r| !r.path.is_empty());
+                c
+            })
             .unwrap_or_default()
     }
 

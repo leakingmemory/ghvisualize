@@ -9,14 +9,15 @@ are handled by the app itself. Authenticate with `gh auth login` (add
 
 ## Adding repositories
 
-The input field accepts:
+The app monitors **local clones**. Use **File → Add repository…** (Ctrl+O) to
+pick one or more clone directories, or drag folders onto the window. The
+GitHub repo is derived from the clone's `origin` remote (or its first remote)
+and re-read on every refresh, so renamed remotes are picked up automatically.
+The local path identifies each entry, so two clones of the same repo can be
+monitored side by side.
 
-- `owner/repo` (github.com)
-- `host/owner/repo` (e.g. a GHE host)
-- a clone URL (`git@host:owner/repo.git`, `https://host/owner/repo`)
-- a path to a local clone. The `origin` remote (or the first remote) picks the
-  repo, and the table also shows branch, uncommitted files and ahead/behind.
-  Adding a path for a repo that is already in the list attaches the clone to it.
+Other menu items: **File → Refresh all** (F5), **File → Quit** (Ctrl+Q), and
+**Settings** for the auto-refresh interval and `git fetch` on refresh.
 
 ## Columns
 

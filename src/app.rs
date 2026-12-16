@@ -1,18 +1,26 @@
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant, SystemTime};
 
-use eframe::egui::{self, Color32, RichText};
+use eframe::egui::{self, Color32, Key, KeyboardShortcut, Modifiers, RichText};
 use egui_extras::{Column, TableBuilder};
 
 use crate::backend;
-use crate::config::Config;
+use crate::config::{config_path, Config};
 use crate::model::*;
 
 enum Msg {
     Status(String, RepoStatus),
+    /// Result of resolving one picked/dropped directory.
     Added(Result<RepoEntry, String>),
+    /// The folder picker closed (with or without a selection).
+    PickerClosed,
 }
+
+const ADD_SHORTCUT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::O);
+const REFRESH_SHORTCUT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::NONE, Key::F5);
+const QUIT_SHORTCUT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Q);
 
 pub struct App {
     config: Config,
@@ -20,8 +28,9 @@ pub struct App {
     in_flight: HashSet<String>,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
-    add_input: String,
-    adding: bool,
+    picker_open: bool,
+    /// Directories currently being resolved into repo entries.
+    resolving: usize,
     message: Option<(String, bool)>, // (text, is_error)
     last_refresh: Option<Instant>,
     pending_remove: Option<String>,
@@ -33,7 +42,7 @@ const YELLOW: Color32 = Color32::from_rgb(200, 180, 40);
 const GREEN: Color32 = Color32::from_rgb(60, 170, 80);
 
 impl App {
-    pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let (tx, rx) = channel();
         let mut app = Self {
             config: Config::load(),
@@ -41,13 +50,13 @@ impl App {
             in_flight: HashSet::new(),
             tx,
             rx,
-            add_input: String::new(),
-            adding: false,
+            picker_open: false,
+            resolving: 0,
             message: None,
             last_refresh: None,
             pending_remove: None,
         };
-        app.refresh_all(&_cc.egui_ctx);
+        app.refresh_all(&cc.egui_ctx);
         app
     }
 
@@ -58,7 +67,7 @@ impl App {
     }
 
     fn refresh(&mut self, repo: &RepoEntry, ctx: &egui::Context) {
-        let key = repo.key();
+        let key = repo.key().to_string();
         if !self.in_flight.insert(key.clone()) {
             return;
         }
@@ -80,17 +89,34 @@ impl App {
         }
     }
 
-    fn start_add(&mut self, ctx: &egui::Context) {
-        let input = self.add_input.trim().to_string();
-        if input.is_empty() || self.adding {
+    /// Open a native folder picker (in a worker thread so the UI keeps running).
+    fn open_picker(&mut self, ctx: &egui::Context) {
+        if self.picker_open {
             return;
         }
-        self.adding = true;
+        self.picker_open = true;
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let r = backend::resolve_input(&input).map_err(|e| format!("{input}: {e:#}"));
-            let _ = tx.send(Msg::Added(r));
+            let dirs = rfd::FileDialog::new()
+                .set_title("Add local repository clone(s)")
+                .pick_folders()
+                .unwrap_or_default();
+            let _ = tx.send(Msg::PickerClosed);
+            resolve_dirs(dirs, &tx);
+            ctx.request_repaint();
+        });
+    }
+
+    fn add_dirs(&mut self, dirs: Vec<PathBuf>, ctx: &egui::Context) {
+        if dirs.is_empty() {
+            return;
+        }
+        self.resolving += dirs.len();
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            resolve_dirs(dirs, &tx);
             ctx.request_repaint();
         });
     }
@@ -100,35 +126,43 @@ impl App {
             match msg {
                 Msg::Status(key, status) => {
                     self.in_flight.remove(&key);
-                    // Ignore results for repos that were removed meanwhile.
-                    if self.config.repos.iter().any(|r| r.key() == key) {
-                        self.statuses.insert(key, status);
-                    }
-                }
-                Msg::Added(Ok(entry)) => {
-                    self.adding = false;
-                    if let Some(existing) = self.config.repos.iter_mut().find(|r| r.key() == entry.key()) {
-                        // Allow attaching a local clone to an already-monitored repo.
-                        if entry.local_path.is_some() {
-                            existing.local_path = entry.local_path.clone();
-                            self.message = Some((format!("Updated local path for {}", entry.display_name()), false));
-                        } else {
-                            self.message = Some((format!("{} is already monitored", entry.display_name()), true));
+                    let Some(idx) = self.config.repos.iter().position(|r| r.key() == key) else {
+                        continue; // removed meanwhile
+                    };
+                    if let Some(new) = status.resolved.as_ref().filter(|n| **n != self.config.repos[idx]) {
+                        // Remote changed in the clone; key stays the same since it is the path.
+                        if new.path == key {
+                            self.config.repos[idx] = new.clone();
+                            self.save();
                         }
-                    } else {
-                        self.message = Some((format!("Added {}", entry.display_name()), false));
-                        self.config.repos.push(entry.clone());
                     }
-                    self.add_input.clear();
-                    self.save();
-                    self.refresh(&entry, ctx);
+                    self.statuses.insert(key, status);
                 }
-                Msg::Added(Err(e)) => {
-                    self.adding = false;
-                    self.message = Some((e, true));
+                Msg::PickerClosed => self.picker_open = false,
+                Msg::Added(result) => {
+                    self.resolving = self.resolving.saturating_sub(1);
+                    match result {
+                        Ok(entry) => self.add_entry(entry, ctx),
+                        Err(e) => self.message = Some((e, true)),
+                    }
                 }
             }
         }
+    }
+
+    fn add_entry(&mut self, entry: RepoEntry, ctx: &egui::Context) {
+        if self.config.repos.iter().any(|r| r.key() == entry.key()) {
+            self.message = Some((format!("{} is already monitored", entry.path), true));
+            return;
+        }
+        let mut msg = format!("Added {} ({})", entry.display_name(), entry.path);
+        if let Some(other) = self.config.repos.iter().find(|r| r.same_remote(&entry)) {
+            msg.push_str(&format!(" — note: same remote as {}", other.path));
+        }
+        self.message = Some((msg, false));
+        self.config.repos.push(entry.clone());
+        self.save();
+        self.refresh(&entry, ctx);
     }
 
     fn remove(&mut self, key: &str) {
@@ -137,48 +171,88 @@ impl App {
         self.save();
     }
 
-    fn top_bar(&mut self, ui: &mut egui::Ui) {
-        let ctx = ui.ctx().clone();
-        ui.horizontal(|ui| {
-            ui.label("Add repo:");
-            let resp = ui.add(
-                egui::TextEdit::singleline(&mut self.add_input)
-                    .hint_text("owner/repo, host/owner/repo, URL or path to local clone")
-                    .desired_width(380.0),
-            );
-            let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            if ui.add_enabled(!self.adding, egui::Button::new("Add")).clicked() || enter {
-                self.start_add(&ctx);
-            }
-            if self.adding {
-                ui.spinner();
-            }
-            ui.separator();
-            if ui.button("⟳ Refresh all").clicked() {
-                self.refresh_all(&ctx);
-            }
-            ui.label("Auto (min):");
-            let mut changed = ui
-                .add(egui::DragValue::new(&mut self.config.refresh_minutes).range(0..=1440))
-                .on_hover_text("0 disables automatic refresh")
-                .changed();
-            changed |= ui
-                .checkbox(&mut self.config.git_fetch, "git fetch")
-                .on_hover_text("Run `git fetch` in local clones on refresh to update ahead/behind")
-                .changed();
-            if changed {
-                self.save();
-            }
-            if !self.in_flight.is_empty() {
-                ui.spinner();
-                ui.label(format!("{} refreshing", self.in_flight.len()));
-            }
+    fn handle_input(&mut self, ctx: &egui::Context) {
+        let (add, refresh, quit, dropped) = ctx.input_mut(|i| {
+            (
+                i.consume_shortcut(&ADD_SHORTCUT),
+                i.consume_shortcut(&REFRESH_SHORTCUT),
+                i.consume_shortcut(&QUIT_SHORTCUT),
+                std::mem::take(&mut i.raw.dropped_files),
+            )
         });
+        if add {
+            self.open_picker(ctx);
+        }
+        if refresh {
+            self.refresh_all(ctx);
+        }
+        if quit {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        let dirs: Vec<PathBuf> = dropped
+            .iter()
+            .map(|f| f.path().to_path_buf())
+            .filter(|p| !p.as_os_str().is_empty())
+            .collect();
+        self.add_dirs(dirs, ctx);
+    }
+
+    fn menu_bar(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        egui::MenuBar::new().ui(ui, |ui| {
+            ui.menu_button("File", |ui| {
+                let add = egui::Button::new("Add repository…").shortcut_text(ctx.format_shortcut(&ADD_SHORTCUT));
+                if ui.add_enabled(!self.picker_open, add).clicked() {
+                    self.open_picker(&ctx);
+                }
+                let refresh = egui::Button::new("Refresh all").shortcut_text(ctx.format_shortcut(&REFRESH_SHORTCUT));
+                if ui.add(refresh).clicked() {
+                    self.refresh_all(&ctx);
+                }
+                ui.separator();
+                let quit = egui::Button::new("Quit").shortcut_text(ctx.format_shortcut(&QUIT_SHORTCUT));
+                if ui.add(quit).clicked() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            });
+            ui.menu_button("Settings", |ui| {
+                let mut changed = false;
+                ui.horizontal(|ui| {
+                    ui.label("Auto refresh every");
+                    changed |= ui
+                        .add(egui::DragValue::new(&mut self.config.refresh_minutes).range(0..=1440).suffix(" min"))
+                        .on_hover_text("0 disables automatic refresh")
+                        .changed();
+                });
+                changed |= ui
+                    .checkbox(&mut self.config.git_fetch, "Run git fetch on refresh")
+                    .on_hover_text("Updates ahead/behind counts; contacts the remote for every clone")
+                    .changed();
+                if changed {
+                    self.save();
+                }
+                if let Some(p) = config_path() {
+                    ui.separator();
+                    ui.weak(format!("Config: {}", p.display()));
+                }
+            });
+
+            // Right side: activity indicator.
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let busy = self.in_flight.len() + self.resolving;
+                if busy > 0 || self.picker_open {
+                    ui.label(format!("{busy} pending"));
+                    ui.spinner();
+                }
+            });
+        });
+    }
+
+    fn message_bar(&mut self, ui: &mut egui::Ui) {
         if let Some((msg, is_err)) = &self.message {
             let mut dismiss = false;
             ui.horizontal(|ui| {
-                let color = if *is_err { RED } else { GREEN };
-                ui.colored_label(color, msg);
+                ui.colored_label(if *is_err { RED } else { GREEN }, msg);
                 dismiss = ui.small_button("✕").clicked();
             });
             if dismiss {
@@ -194,13 +268,13 @@ impl App {
         let mut to_remove = None;
 
         let headers = [
-            ("Repository", ""),
+            ("Repository", "Remote repository; hover for the local path"),
+            ("Local clone", "Branch, uncommitted files, ahead/behind upstream"),
             ("Issues", "Open issues (unassigned)"),
             ("Pull requests", "Open PRs: draft / approved / changes requested / awaiting review"),
             ("Dependabot", "Open Dependabot alerts by severity: C critical, H high, M medium, L low"),
             ("Code scanning", "Open code scanning alerts by severity"),
             ("Secrets", "Open secret scanning alerts"),
-            ("Local clone", "Branch, uncommitted files, ahead/behind upstream"),
             ("Updated", ""),
             ("", ""),
         ];
@@ -210,12 +284,12 @@ impl App {
             .resizable(true)
             .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
             .column(Column::initial(220.0).at_least(120.0).clip(true))
-            .column(Column::initial(90.0))
+            .column(Column::initial(200.0).clip(true))
+            .column(Column::initial(110.0))
             .column(Column::initial(190.0))
             .column(Column::initial(170.0))
             .column(Column::initial(170.0))
             .column(Column::initial(70.0))
-            .column(Column::initial(200.0).clip(true))
             .column(Column::initial(80.0))
             .column(Column::remainder().at_least(90.0))
             .header(24.0, |mut header| {
@@ -230,15 +304,29 @@ impl App {
             })
             .body(|mut body| {
                 for repo in &repos {
-                    let key = repo.key();
+                    let key = repo.key().to_string();
                     let status = self.statuses.get(&key);
                     let loading = self.in_flight.contains(&key);
                     body.row(26.0, |mut row| {
                         row.col(|ui| {
-                            let r = ui.hyperlink_to(repo.display_name(), repo.web_url(""));
-                            if let Some(p) = &repo.local_path {
-                                r.on_hover_text(format!("Local clone: {p}"));
-                            }
+                            ui.hyperlink_to(repo.display_name(), repo.web_url(""))
+                                .on_hover_text(format!("{}\n{}", repo.web_url(""), repo.path));
+                        });
+                        row.col(|ui| {
+                            section(ui, status.map(|s| &s.local), loading, |ui, l| {
+                                ui.label(&l.branch).on_hover_text(&repo.path);
+                                if l.dirty_files > 0 {
+                                    ui.colored_label(ORANGE, format!("✎{}", l.dirty_files))
+                                        .on_hover_text("uncommitted/untracked files");
+                                }
+                                if l.ahead > 0 {
+                                    ui.label(format!("↑{}", l.ahead)).on_hover_text("commits ahead of upstream");
+                                }
+                                if l.behind > 0 {
+                                    ui.colored_label(YELLOW, format!("↓{}", l.behind))
+                                        .on_hover_text("commits behind upstream");
+                                }
+                            })
                         });
                         row.col(|ui| {
                             section(ui, status.map(|s| &s.issues), loading, |ui, i| {
@@ -277,30 +365,6 @@ impl App {
                                 count_link(ui, *n, &repo.web_url("/security/secret-scanning"), Some(RED));
                             })
                         });
-                        row.col(|ui| match status.and_then(|s| s.local.as_ref()) {
-                            None if repo.local_path.is_none() => {
-                                ui.weak("—");
-                            }
-                            None => {
-                                if loading {
-                                    ui.spinner();
-                                }
-                            }
-                            Some(local) => section(ui, Some(local), false, |ui, l| {
-                                ui.label(&l.branch);
-                                if l.dirty_files > 0 {
-                                    ui.colored_label(ORANGE, format!("✎{}", l.dirty_files))
-                                        .on_hover_text("uncommitted/untracked files");
-                                }
-                                if l.ahead > 0 {
-                                    ui.label(format!("↑{}", l.ahead)).on_hover_text("commits ahead of upstream");
-                                }
-                                if l.behind > 0 {
-                                    ui.colored_label(YELLOW, format!("↓{}", l.behind))
-                                        .on_hover_text("commits behind upstream");
-                                }
-                            }),
-                        });
                         row.col(|ui| {
                             if loading {
                                 ui.spinner();
@@ -319,7 +383,11 @@ impl App {
                                 if ui.small_button("Cancel").clicked() {
                                     self.pending_remove = None;
                                 }
-                            } else if ui.small_button("🗑").on_hover_text("Stop monitoring").clicked() {
+                            } else if ui
+                                .small_button("🗑")
+                                .on_hover_text("Stop monitoring (the clone is not touched)")
+                                .clicked()
+                            {
                                 self.pending_remove = Some(key.clone());
                             }
                         });
@@ -334,6 +402,13 @@ impl App {
             self.pending_remove = None;
             self.remove(&k);
         }
+    }
+}
+
+fn resolve_dirs(dirs: Vec<PathBuf>, tx: &Sender<Msg>) {
+    for dir in dirs {
+        let r = backend::resolve_clone(&dir).map_err(|e| format!("{}: {e:#}", dir.display()));
+        let _ = tx.send(Msg::Added(r));
     }
 }
 
@@ -402,6 +477,7 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = &ui.ctx().clone();
         self.handle_messages(ctx);
+        self.handle_input(ctx);
 
         if self.config.refresh_minutes > 0 {
             let interval = Duration::from_secs(self.config.refresh_minutes as u64 * 60);
@@ -415,19 +491,39 @@ impl eframe::App for App {
         // Keep the "updated x ago" column fresh.
         ctx.request_repaint_after(Duration::from_secs(30));
 
-        egui::Panel::top("top").show(ui, |ui| {
-            ui.add_space(4.0);
-            self.top_bar(ui);
-            ui.add_space(4.0);
-        });
+        egui::Panel::top("menu").show(ui, |ui| self.menu_bar(ui));
+        if self.message.is_some() {
+            egui::Panel::bottom("message").show(ui, |ui| self.message_bar(ui));
+        }
         egui::CentralPanel::default().show(ui, |ui| {
             if self.config.repos.is_empty() {
-                ui.centered_and_justified(|ui| {
-                    ui.weak("No repositories monitored yet. Add one above.");
+                ui.vertical_centered(|ui| {
+                    ui.add_space(ui.available_height() / 3.0);
+                    ui.weak("No repositories monitored yet.");
+                    ui.add_space(8.0);
+                    if ui.add_enabled(!self.picker_open, egui::Button::new("Add repository…")).clicked() {
+                        self.open_picker(ctx);
+                    }
+                    ui.add_space(4.0);
+                    ui.weak("…or drop local clone folders onto this window.");
                 });
             } else {
                 egui::ScrollArea::horizontal().show(ui, |ui| self.table(ui));
             }
         });
+
+        // Highlight the window while folders are being dragged over it.
+        if ctx.input(|i| !i.raw.hovered_files.is_empty()) {
+            let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("drop")));
+            let rect = ctx.content_rect();
+            painter.rect_filled(rect, 0.0, Color32::from_black_alpha(160));
+            painter.text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                "Drop local clone folder(s) to add",
+                egui::FontId::proportional(22.0),
+                Color32::WHITE,
+            );
+        }
     }
 }

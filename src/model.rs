@@ -1,20 +1,27 @@
 use serde::{Deserialize, Serialize};
 
-/// A repository the user wants to monitor, as persisted in the config file.
+/// A monitored local clone, as persisted in the config file.
+///
+/// The local path is the identity; host/owner/name are derived from the
+/// clone's remote and re-resolved on every refresh.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RepoEntry {
+    /// Top-level directory of the local clone.
+    #[serde(default, alias = "local_path")]
+    pub path: String,
     /// GitHub host, e.g. `github.com` or a GitHub Enterprise hostname.
     pub host: String,
     pub owner: String,
     pub name: String,
-    /// Optional path to a local clone, used for branch/dirty/ahead-behind info.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub local_path: Option<String>,
 }
 
 impl RepoEntry {
-    pub fn key(&self) -> String {
-        format!("{}/{}/{}", self.host, self.owner, self.name)
+    pub fn key(&self) -> &str {
+        &self.path
+    }
+
+    pub fn same_remote(&self, other: &RepoEntry) -> bool {
+        self.host == other.host && self.owner == other.owner && self.name == other.name
     }
 
     pub fn display_name(&self) -> String {
@@ -91,6 +98,8 @@ pub struct RepoStatus {
     pub dependabot: Section<SeverityCounts>,
     pub code_scanning: Section<SeverityCounts>,
     pub secret_scanning: Section<u32>,
-    pub local: Option<Section<LocalSummary>>,
+    pub local: Section<LocalSummary>,
+    /// The entry as re-resolved from the clone's remote, if that succeeded.
+    pub resolved: Option<RepoEntry>,
     pub fetched_at: std::time::SystemTime,
 }

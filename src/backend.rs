@@ -62,56 +62,22 @@ pub fn parse_remote_url(url: &str) -> Option<(String, String, String)> {
     Some((host, owner, name))
 }
 
-/// Turn user input into a repo entry. Accepts:
-/// - a path to a local clone (remote `origin` is used, or the first remote)
-/// - `owner/name` (github.com)
-/// - `host/owner/name`
-/// - a full https/ssh URL
-pub fn resolve_input(input: &str) -> Result<RepoEntry> {
-    let input = input.trim();
-    if input.is_empty() {
-        bail!("empty input");
+/// Resolve a directory inside a local clone into a repo entry, using the
+/// `origin` remote (or the first remote if there is no `origin`).
+pub fn resolve_clone(dir: &Path) -> Result<RepoEntry> {
+    if !dir.is_dir() {
+        bail!("{} is not a directory", dir.display());
     }
-    let expanded = if let Some(rest) = input.strip_prefix("~/") {
-        std::env::var("HOME").map(|h| format!("{h}/{rest}")).unwrap_or(input.to_string())
-    } else {
-        input.to_string()
-    };
-    let path = Path::new(&expanded);
-    if path.is_dir() {
-        let top = run(Command::new("git").arg("-C").arg(path).args(["rev-parse", "--show-toplevel"]))
-            .context("not a git repository")?;
-        let top = top.trim().to_string();
-        let remote_url = run(Command::new("git").arg("-C").arg(&top).args(["remote", "get-url", "origin"]))
-            .or_else(|_| -> Result<String> {
-                let remotes = run(Command::new("git").arg("-C").arg(&top).arg("remote"))?;
-                let first = remotes.lines().next().ok_or_else(|| anyhow!("repository has no remotes"))?;
-                run(Command::new("git").arg("-C").arg(&top).args(["remote", "get-url", first]))
-            })?;
-        let (host, owner, name) = parse_remote_url(&remote_url)
-            .ok_or_else(|| anyhow!("cannot parse remote URL {}", remote_url.trim()))?;
-        return Ok(RepoEntry { host, owner, name, local_path: Some(top) });
-    }
-    if let Some(parsed) = parse_remote_url(input).filter(|_| input.contains("://") || input.contains('@')) {
-        let (host, owner, name) = parsed;
-        return Ok(RepoEntry { host, owner, name, local_path: None });
-    }
-    let parts: Vec<&str> = input.trim_end_matches(".git").split('/').filter(|s| !s.is_empty()).collect();
-    match parts.as_slice() {
-        [owner, name] => Ok(RepoEntry {
-            host: "github.com".into(),
-            owner: owner.to_string(),
-            name: name.to_string(),
-            local_path: None,
-        }),
-        [host, owner, name] => Ok(RepoEntry {
-            host: host.to_string(),
-            owner: owner.to_string(),
-            name: name.to_string(),
-            local_path: None,
-        }),
-        _ => bail!("expected a local path, owner/repo, host/owner/repo or a URL"),
-    }
+    let git = |args: &[&str]| run(Command::new("git").arg("-C").arg(dir).args(args));
+    let top = git(&["rev-parse", "--show-toplevel"]).context("not a git repository")?;
+    let remote_url = git(&["remote", "get-url", "origin"]).or_else(|_| -> Result<String> {
+        let remotes = git(&["remote"])?;
+        let first = remotes.lines().next().ok_or_else(|| anyhow!("repository has no remotes"))?;
+        git(&["remote", "get-url", first])
+    })?;
+    let (host, owner, name) = parse_remote_url(&remote_url)
+        .ok_or_else(|| anyhow!("cannot parse remote URL {}", remote_url.trim()))?;
+    Ok(RepoEntry { path: top.trim().to_string(), host, owner, name })
 }
 
 const SUMMARY_QUERY: &str = r#"
@@ -272,23 +238,28 @@ pub fn git_fetch(path: &str) -> Result<()> {
 }
 
 /// Collect everything for one repository. Blocking; call from a worker thread.
-pub fn fetch_status(repo: &RepoEntry, fetch_local_clone: bool) -> RepoStatus {
-    // Run the independent network calls in parallel.
+pub fn fetch_status(stored: &RepoEntry, fetch_local_clone: bool) -> RepoStatus {
+    // Pick up remote changes (renames, moved origin) in the clone.
+    let resolved = resolve_clone(Path::new(&stored.path));
+    let repo = resolved.as_ref().unwrap_or(stored);
+    let local_err = resolved.as_ref().err().map(|e| format!("{e:#}"));
+    let resolved_entry = resolved.as_ref().ok().cloned();
+    // Run the independent calls in parallel.
     std::thread::scope(|s| {
         let ip = s.spawn(|| fetch_issues_and_prs(repo));
         let dep = s.spawn(|| fetch_dependabot(repo));
         let cs = s.spawn(|| fetch_code_scanning(repo));
         let ss = s.spawn(|| fetch_secret_scanning(repo));
-        let local = repo.local_path.as_deref().map(|p| {
-            let mut fetch_err = None;
-            if fetch_local_clone {
-                fetch_err = git_fetch(p).err();
+        let local = match local_err {
+            Some(e) => Err(e),
+            None => {
+                let fetch_err = if fetch_local_clone { git_fetch(&repo.path).err() } else { None };
+                fetch_local(&repo.path).and_then(|l| match fetch_err {
+                    Some(e) => Err(format!("git fetch failed: {e}")),
+                    None => Ok(l),
+                })
             }
-            fetch_local(p).and_then(|l| match fetch_err {
-                Some(e) => Err(format!("git fetch failed: {e}")),
-                None => Ok(l),
-            })
-        });
+        };
         let (issues, prs) = ip.join().unwrap_or_else(|_| (Err("panic".into()), Err("panic".into())));
         RepoStatus {
             issues,
@@ -297,6 +268,7 @@ pub fn fetch_status(repo: &RepoEntry, fetch_local_clone: bool) -> RepoStatus {
             code_scanning: cs.join().unwrap_or_else(|_| Err("panic".into())),
             secret_scanning: ss.join().unwrap_or_else(|_| Err("panic".into())),
             local,
+            resolved: resolved_entry,
             fetched_at: std::time::SystemTime::now(),
         }
     })
@@ -318,14 +290,6 @@ mod tests {
             Some(("ghe.corp.example".into(), "team".into(), "proj".into()))
         );
     }
-
-    #[test]
-    fn resolves_shorthand() {
-        let r = resolve_input("o/r").unwrap();
-        assert_eq!((r.host.as_str(), r.owner.as_str(), r.name.as_str()), ("github.com", "o", "r"));
-        let r = resolve_input("ghe.local/o/r").unwrap();
-        assert_eq!(r.host, "ghe.local");
-    }
 }
 
 #[cfg(test)]
@@ -333,7 +297,8 @@ mod live {
     #[test]
     #[ignore]
     fn live_fetch() {
-        let r = super::resolve_input(&std::env::var("REPO").unwrap()).unwrap();
+        let dir = std::env::var("REPO_DIR").unwrap();
+        let r = super::resolve_clone(std::path::Path::new(&dir)).unwrap();
         println!("{:#?}", super::fetch_status(&r, false));
     }
 }
