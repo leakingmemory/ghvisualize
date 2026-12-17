@@ -71,6 +71,15 @@ apps:
       - removable-media
       - network
       - password-manager-service
+  # The review-draft tool for agents (ghvisualize.agent); it shares the
+  # app's drafts in the snap's own data directory.
+  agent:
+    command: bin/ghvisualize-agent
+    plugs:
+      - home
+      - removable-media
+      - network
+      - password-manager-service
   # The bundled gh, for "ghvisualize.gh auth login" and friends.
   gh:
     command: usr/bin/gh

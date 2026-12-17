@@ -47,6 +47,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           New-Item -ItemType Directory -Force dist/ghvisualize | Out-Null
           Copy-Item target/release/ghvisualize.exe dist/ghvisualize/
+          Copy-Item target/release/ghvisualize-agent.exe dist/ghvisualize/
           Copy-Item LICENSE dist/ghvisualize/LICENSE.txt
           Copy-Item README.md dist/ghvisualize/
           Get-ChildItem dist/ghvisualize

@@ -22,6 +22,28 @@ fn run(cmd: &mut Command) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+/// Like [`run`], writing `input` to the command's standard input.
+fn run_with_input(cmd: &mut Command, input: &[u8]) -> Result<String> {
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("failed to spawn {:?}", cmd.get_program()))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(input).context("writing to the command")?;
+    }
+    let out = child.wait_with_output()?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let first = stderr.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+        bail!("{}", first.trim());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
 /// True when running inside a Flatpak sandbox.
 fn in_flatpak() -> bool {
     static IN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -472,6 +494,7 @@ fn parse_review_threads(nodes: &Value) -> Vec<ReviewThread> {
                     url: s(&c["url"]),
                 })
                 .collect(),
+            agent: None,
         })
         .collect()
 }
@@ -630,6 +653,112 @@ fn local_diff(
 }
 
 /// Fetch the unified diff of a pull request (base...head, as GitHub shows it).
+/// One pull request and its description, from the REST API.
+pub fn fetch_pull_request(repo: &RepoEntry, number: u64) -> Result<(PullRequest, String)> {
+    let path = format!("repos/{}/{}/pulls/{}", repo.owner, repo.name, number);
+    let p = gh_json(&repo.host, &["api", "--hostname", &repo.host, &path])?;
+    Ok(parse_rest_pull_request(&p))
+}
+
+fn parse_rest_pull_request(p: &Value) -> (PullRequest, String) {
+    let s = |v: &Value| v.as_str().unwrap_or_default().to_string();
+    let n = |v: &Value| v.as_u64().unwrap_or(0) as u32;
+    let pr = PullRequest {
+        number: p["number"].as_u64().unwrap_or(0),
+        id: s(&p["node_id"]),
+        title: s(&p["title"]),
+        url: s(&p["html_url"]),
+        author: p["user"]["login"].as_str().unwrap_or("ghost").to_string(),
+        is_draft: p["draft"].as_bool().unwrap_or(false),
+        head_ref: s(&p["head"]["ref"]),
+        base_ref: s(&p["base"]["ref"]),
+        head_oid: s(&p["head"]["sha"]),
+        base_oid: s(&p["base"]["sha"]),
+        is_cross_repository: p["head"]["repo"]["full_name"] != p["base"]["repo"]["full_name"],
+        created_at: s(&p["created_at"]),
+        updated_at: s(&p["updated_at"]),
+        additions: n(&p["additions"]),
+        deletions: n(&p["deletions"]),
+        changed_files: n(&p["changed_files"]),
+        ..PullRequest::default()
+    };
+    (pr, s(&p["body"]))
+}
+
+/// A review to post on a pull request.
+#[derive(Debug, Clone)]
+pub struct ReviewSubmission {
+    pub number: u64,
+    /// The commit the comments' line numbers refer to.
+    pub commit: String,
+    /// APPROVE, COMMENT or REQUEST_CHANGES.
+    pub event: &'static str,
+    pub body: String,
+    pub comments: Vec<SubmitComment>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SubmitComment {
+    pub path: String,
+    pub line: u32,
+    pub start_line: Option<u32>,
+    /// RIGHT (new file) or LEFT (old file).
+    pub side: &'static str,
+    pub body: String,
+}
+
+fn review_payload(r: &ReviewSubmission) -> Value {
+    let comments: Vec<Value> = r
+        .comments
+        .iter()
+        .map(|c| {
+            let mut v = serde_json::json!({
+                "path": c.path,
+                "line": c.line,
+                "side": c.side,
+                "body": c.body,
+            });
+            if let Some(start) = c.start_line.filter(|&s| s < c.line) {
+                v["start_line"] = start.into();
+                v["start_side"] = c.side.into();
+            }
+            v
+        })
+        .collect();
+    let mut v = serde_json::json!({
+        "commit_id": r.commit,
+        "event": r.event,
+        "comments": comments,
+    });
+    if !r.body.is_empty() {
+        v["body"] = r.body.clone().into();
+    }
+    v
+}
+
+/// Post a review with its line comments in one go. Returns the review's URL.
+pub fn submit_review(repo: &RepoEntry, r: &ReviewSubmission) -> Result<String> {
+    let path = format!(
+        "repos/{}/{}/pulls/{}/reviews",
+        repo.owner, repo.name, r.number
+    );
+    let mut c = gh(&repo.host);
+    c.args([
+        "api",
+        "--hostname",
+        &repo.host,
+        "--method",
+        "POST",
+        &path,
+        "--input",
+        "-",
+    ]);
+    let body = serde_json::to_vec(&review_payload(r))?;
+    let out = run_with_input(&mut c, &body)?;
+    let v: Value = serde_json::from_str(&out).unwrap_or_default();
+    Ok(v["html_url"].as_str().unwrap_or_default().to_string())
+}
+
 pub fn fetch_pull_request_diff(repo: &RepoEntry, number: u64) -> Result<String> {
     let path = format!("repos/{}/{}/pulls/{}", repo.owner, repo.name, number);
     let mut c = gh(&repo.host);
@@ -1054,6 +1183,66 @@ mod tests {
         assert_eq!(prs[1].author, "ghost");
         assert!(prs[1].is_draft);
         assert_eq!(prs[1].checks, None);
+    }
+
+    #[test]
+    fn builds_review_payloads() {
+        let r = ReviewSubmission {
+            number: 3,
+            commit: "abc".into(),
+            event: "REQUEST_CHANGES",
+            body: "Please fix".into(),
+            comments: vec![
+                SubmitComment {
+                    path: "a.rs".into(),
+                    line: 12,
+                    start_line: Some(10),
+                    side: "RIGHT",
+                    body: "Range".into(),
+                },
+                SubmitComment {
+                    path: "b.rs".into(),
+                    line: 4,
+                    start_line: Some(4),
+                    side: "LEFT",
+                    body: "One".into(),
+                },
+            ],
+        };
+        let v = review_payload(&r);
+        assert_eq!(v["commit_id"], "abc");
+        assert_eq!(v["event"], "REQUEST_CHANGES");
+        assert_eq!(v["body"], "Please fix");
+        assert_eq!(v["comments"][0]["start_line"], 10);
+        assert_eq!(v["comments"][0]["start_side"], "RIGHT");
+        assert!(v["comments"][1].get("start_line").is_none());
+        assert_eq!(v["comments"][1]["side"], "LEFT");
+        let plain = review_payload(&ReviewSubmission {
+            body: String::new(),
+            comments: vec![],
+            event: "APPROVE",
+            ..r
+        });
+        assert!(plain.get("body").is_none());
+    }
+
+    #[test]
+    fn parses_rest_pull_requests() {
+        let p: Value = serde_json::from_str(
+            r#"{"number": 5, "node_id": "PR_x", "title": "T", "html_url": "u",
+                "user": {"login": "al"}, "draft": false, "body": "Text",
+                "head": {"ref": "f", "sha": "h1", "repo": {"full_name": "a/r"}},
+                "base": {"ref": "main", "sha": "b1", "repo": {"full_name": "o/r"}},
+                "additions": 3, "deletions": 1, "changed_files": 2}"#,
+        )
+        .unwrap();
+        let (pr, body) = parse_rest_pull_request(&p);
+        assert_eq!(
+            (pr.number, pr.head_oid.as_str(), pr.base_ref.as_str()),
+            (5, "h1", "main")
+        );
+        assert!(pr.is_cross_repository);
+        assert_eq!(body, "Text");
     }
 
     #[test]

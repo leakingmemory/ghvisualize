@@ -26,6 +26,7 @@
       "build-commands": [
         "cargo build --frozen --release",
         "install -Dm755 target/release/ghvisualize \"${FLATPAK_DEST}/bin/ghvisualize\"",
+        "install -Dm755 target/release/ghvisualize-agent \"${FLATPAK_DEST}/bin/ghvisualize-agent\"",
         "install -Dm644 ghvisualize.desktop \"${FLATPAK_DEST}/share/applications/${FLATPAK_ID}.desktop\"",
         "sed -i -e \"s/^Icon=.*/Icon=${FLATPAK_ID}/\" -e \"s/^StartupWMClass=.*/StartupWMClass=${FLATPAK_ID}/\" \"${FLATPAK_DEST}/share/applications/${FLATPAK_ID}.desktop\"",
         "install -Dm644 assets/logo.svg \"${FLATPAK_DEST}/share/icons/hicolor/scalable/apps/${FLATPAK_ID}.svg\"",

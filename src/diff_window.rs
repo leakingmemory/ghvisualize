@@ -1,11 +1,16 @@
-//! Window showing the diff of one pull request.
+//! Window showing the diff of one pull request, with its review threads and
+//! the review draft an agent prepared for it.
 
 use std::collections::HashSet;
+use std::path::PathBuf;
+use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui::{self, Color32, FontId, RichText, Sense, TextStyle, text::LayoutJob};
 
+use crate::agent::{self, ItemKind, ItemStatus, ReviewDraft, VerdictKind};
+use crate::backend::{ReviewSubmission, SubmitComment};
 use crate::diff::{Diff, FileDiff, FileStatus, LineKind};
-use crate::model::{PullRequest, RepoEntry, ReviewThread};
+use crate::model::{AgentRef, AuthorKind, PullRequest, RepoEntry, ReviewComment, ReviewThread};
 use crate::review::{self, Placement};
 use crate::stack::StackContext;
 
@@ -14,10 +19,14 @@ const RED: Color32 = Color32::from_rgb(220, 60, 60);
 const BLUE: Color32 = Color32::from_rgb(90, 140, 220);
 const ORANGE: Color32 = Color32::from_rgb(230, 140, 40);
 const PURPLE: Color32 = Color32::from_rgb(150, 110, 230);
+/// Agent notes (for the reviewer only).
+const TEAL: Color32 = Color32::from_rgb(40, 165, 165);
 /// Comment text is wrapped at this many characters.
 const COMMENT_WIDTH: usize = 100;
 /// Comment rows start under the code, past the two line-number columns.
 const COMMENT_INDENT: &str = "            ";
+/// How often to look for changes to the review draft file.
+const DRAFT_POLL: Duration = Duration::from_secs(1);
 
 /// One fixed-height row of the flattened diff, so only visible rows are drawn.
 #[derive(Clone, Copy)]
@@ -28,7 +37,7 @@ enum Row {
     Line(usize, usize, usize),
     /// A heading above threads on files that are not in the diff.
     Section(&'static str),
-    /// A review thread's header (click to open or close it).
+    /// A thread's header (click to open or close it).
     Thread(usize),
     /// Author and age of a comment (click to open it on GitHub).
     Comment(usize, usize),
@@ -41,6 +50,34 @@ enum Click {
     ToggleFile(usize),
     ToggleThread(usize),
     OpenUrl(String),
+    /// Include a staged comment in the review, or leave it out.
+    ToggleInclude(String),
+}
+
+/// What a thread in the combined list is.
+#[derive(Clone, PartialEq, Eq)]
+enum ThreadKey {
+    /// Index into the GitHub threads.
+    GitHub(usize),
+    /// Id of a draft item.
+    Agent(String),
+}
+
+/// The review being prepared in the submit dialog.
+struct SubmitForm {
+    event: &'static str,
+    body: String,
+    comments: Vec<FormComment>,
+    error: Option<String>,
+    busy: bool,
+}
+
+struct FormComment {
+    id: String,
+    include: bool,
+    location: String,
+    body: String,
+    item: agent::DraftItem,
 }
 
 pub struct DiffWindow {
@@ -60,24 +97,44 @@ pub struct DiffWindow {
     rows: Vec<Row>,
     /// Row to scroll to on the next frame.
     scroll_to: Option<usize>,
-    /// Review comment threads; None while loading.
+    /// Review comment threads from GitHub; None while loading.
     threads: Option<Result<Vec<ReviewThread>, String>>,
-    /// Each thread's comments, wrapped into lines.
+    /// GitHub threads shown open (unresolved, current ones start open).
+    gh_open: HashSet<usize>,
+    /// Agent items folded by the user.
+    agent_closed: HashSet<String>,
+    /// The shown threads: GitHub's, then the draft's items on files.
+    all: Vec<ReviewThread>,
+    keys: Vec<ThreadKey>,
+    /// Each shown thread's comments, wrapped into lines.
     wrapped: Vec<Vec<Vec<String>>>,
-    /// Threads shown open (unresolved, current ones start open).
     open_threads: HashSet<usize>,
     placement: Placement,
     show_comments: bool,
+    show_agent: bool,
+    /// The agent's review draft for this pull request.
+    draft: Option<ReviewDraft>,
+    draft_path: Option<PathBuf>,
+    draft_error: Option<String>,
+    /// Modification time and size of the draft file when last read.
+    draft_stamp: Option<(SystemTime, u64)>,
+    draft_checked: Option<Instant>,
+    submit: Option<SubmitForm>,
+    /// Result of the last submitted review: its URL, or the error.
+    submit_message: Option<Result<String, String>>,
 }
 
 pub enum DiffAction {
     None,
     Refresh,
+    /// Post this review; the ids are the draft items it posts.
+    Submit(ReviewSubmission, Vec<String>),
 }
 
 impl DiffWindow {
     pub fn new(repo: RepoEntry, pr: PullRequest, stack: Option<StackContext>) -> Self {
-        Self {
+        let draft_path = agent::draft_path(&repo, pr.number).ok();
+        let mut w = Self {
             repo,
             pr,
             stack,
@@ -90,25 +147,30 @@ impl DiffWindow {
             rows: Vec::new(),
             scroll_to: None,
             threads: None,
+            gh_open: HashSet::new(),
+            agent_closed: HashSet::new(),
+            all: Vec::new(),
+            keys: Vec::new(),
             wrapped: Vec::new(),
             open_threads: HashSet::new(),
             placement: Placement::default(),
             show_comments: true,
-        }
+            show_agent: true,
+            draft: None,
+            draft_path,
+            draft_error: None,
+            draft_stamp: None,
+            draft_checked: None,
+            submit: None,
+            submit_message: None,
+        };
+        w.reload_draft_if_changed();
+        w
     }
 
     pub fn set_threads(&mut self, result: Result<Vec<ReviewThread>, String>) {
         if let Ok(threads) = &result {
-            self.wrapped = threads
-                .iter()
-                .map(|t| {
-                    t.comments
-                        .iter()
-                        .map(|c| review::wrap(&c.body, COMMENT_WIDTH))
-                        .collect()
-                })
-                .collect();
-            self.open_threads = (0..threads.len())
+            self.gh_open = (0..threads.len())
                 .filter(|&i| !threads[i].is_resolved && !threads[i].is_outdated)
                 .collect();
         }
@@ -131,14 +193,130 @@ impl DiffWindow {
         self.rebuild_rows();
     }
 
+    /// Re-read the draft file when it changed (the agent writes it while the
+    /// window is open).
+    fn reload_draft_if_changed(&mut self) {
+        let Some(path) = &self.draft_path else { return };
+        self.draft_checked = Some(Instant::now());
+        let stamp = std::fs::metadata(path)
+            .ok()
+            .map(|m| (m.modified().unwrap_or(SystemTime::UNIX_EPOCH), m.len()));
+        if stamp == self.draft_stamp {
+            return;
+        }
+        self.draft_stamp = stamp;
+        match agent::load(path) {
+            Ok(d) => {
+                self.draft = d.filter(|d| !d.is_empty());
+                self.draft_error = None;
+            }
+            Err(e) => self.draft_error = Some(format!("{e:#}")),
+        }
+        self.rebuild_rows();
+    }
+
+    /// Change a draft item and write the draft back.
+    fn update_item(&mut self, id: &str, f: impl Fn(&mut agent::DraftItem)) {
+        let Some(path) = self.draft_path.clone() else {
+            return;
+        };
+        // Start from the file: the agent may have added items since.
+        let result = agent::load(&path).and_then(|d| {
+            let mut d = d.ok_or_else(|| anyhow::anyhow!("the draft was deleted"))?;
+            if let Some(item) = d.item_mut(id) {
+                f(item);
+            }
+            agent::save(&path, &mut d)
+        });
+        if let Err(e) = result {
+            self.draft_error = Some(format!("{e:#}"));
+        }
+        self.reload_draft_if_changed();
+    }
+
+    /// A review was posted (or failed). Marks the posted items in the draft.
+    pub fn submitted(&mut self, result: Result<String, String>, ids: &[String]) {
+        match result {
+            Ok(url) => {
+                self.submit = None;
+                if let Some(path) = self.draft_path.clone() {
+                    let r = agent::load(&path).and_then(|d| match d {
+                        Some(mut d) => {
+                            for id in ids {
+                                if let Some(i) = d.item_mut(id) {
+                                    i.status = ItemStatus::Posted;
+                                }
+                            }
+                            // The verdict has been acted on.
+                            d.verdict = None;
+                            agent::save(&path, &mut d)
+                        }
+                        None => Ok(()),
+                    });
+                    if let Err(e) = r {
+                        self.draft_error = Some(format!("{e:#}"));
+                    }
+                }
+                self.reload_draft_if_changed();
+                self.submit_message = Some(Ok(url));
+            }
+            Err(e) => match &mut self.submit {
+                Some(f) => {
+                    f.busy = false;
+                    f.error = Some(e);
+                }
+                None => self.submit_message = Some(Err(e)),
+            },
+        }
+    }
+
+    /// Combine GitHub's threads and the draft's items into the shown list.
+    fn combine(&mut self) {
+        self.all.clear();
+        self.keys.clear();
+        if self.show_comments {
+            if let Some(Ok(t)) = &self.threads {
+                for (i, th) in t.iter().enumerate() {
+                    self.all.push(th.clone());
+                    self.keys.push(ThreadKey::GitHub(i));
+                }
+            }
+        }
+        if self.show_agent {
+            if let Some(d) = &self.draft {
+                for item in d.items.iter().filter(|i| i.path.is_some()) {
+                    self.all.push(item_thread(item, &self.pr.head_oid));
+                    self.keys.push(ThreadKey::Agent(item.id.clone()));
+                }
+            }
+        }
+        self.wrapped = self
+            .all
+            .iter()
+            .map(|t| {
+                t.comments
+                    .iter()
+                    .map(|c| review::wrap(&c.body, COMMENT_WIDTH))
+                    .collect()
+            })
+            .collect();
+        self.open_threads = self
+            .keys
+            .iter()
+            .enumerate()
+            .filter(|(_, k)| match k {
+                ThreadKey::GitHub(g) => self.gh_open.contains(g),
+                ThreadKey::Agent(id) => !self.agent_closed.contains(id),
+            })
+            .map(|(i, _)| i)
+            .collect();
+    }
+
     fn rebuild_rows(&mut self) {
+        self.combine();
         self.rows.clear();
         let Some(Ok(diff)) = &self.diff else { return };
-        let threads: &[ReviewThread] = match &self.threads {
-            Some(Ok(t)) if self.show_comments => t,
-            _ => &[],
-        };
-        self.placement = review::place(diff, threads, self.whole_stack);
+        self.placement = review::place(diff, &self.all, self.whole_stack);
         let (placement, wrapped, open) = (&self.placement, &self.wrapped, &self.open_threads);
         let rows = &mut self.rows;
         let push_thread = |rows: &mut Vec<Row>, ti: usize| {
@@ -187,8 +365,18 @@ impl DiffWindow {
     }
 
     fn toggle_thread(&mut self, ti: usize) {
-        if !self.open_threads.remove(&ti) {
-            self.open_threads.insert(ti);
+        match self.keys.get(ti).cloned() {
+            Some(ThreadKey::GitHub(g)) => {
+                if !self.gh_open.remove(&g) {
+                    self.gh_open.insert(g);
+                }
+            }
+            Some(ThreadKey::Agent(id)) => {
+                if !self.agent_closed.remove(&id) {
+                    self.agent_closed.insert(id);
+                }
+            }
+            None => {}
         }
         self.rebuild_rows();
     }
@@ -222,6 +410,10 @@ impl DiffWindow {
 
     pub fn show(&mut self, ctx: &egui::Context) -> DiffAction {
         let mut action = DiffAction::None;
+        if self.draft_checked.is_none_or(|t| t.elapsed() >= DRAFT_POLL) {
+            self.reload_draft_if_changed();
+        }
+        ctx.request_repaint_after(DRAFT_POLL);
         let mut open = self.open;
         egui::Window::new(format!(
             "#{} {} — {}",
@@ -239,6 +431,7 @@ impl DiffWindow {
             if let Some(note) = &self.source_note {
                 ui.weak(note);
             }
+            self.review_panel(ui);
             ui.separator();
             match &self.diff {
                 None => {
@@ -261,6 +454,9 @@ impl DiffWindow {
             }
         });
         self.open = open;
+        if let Some(a) = self.submit_dialog(ctx) {
+            action = a;
+        }
         action
     }
 
@@ -360,6 +556,302 @@ impl DiffWindow {
         });
     }
 
+    /// The agent's verdict, general notes and the submit button.
+    fn review_panel(&mut self, ui: &mut egui::Ui) {
+        if let Some(e) = &self.draft_error {
+            ui.colored_label(RED, format!("Review draft: {e}"));
+        }
+        let mut dismiss = false;
+        if let Some(msg) = &self.submit_message {
+            ui.horizontal(|ui| {
+                match msg {
+                    Ok(url) => {
+                        ui.colored_label(GREEN, "Review posted.");
+                        if !url.is_empty() {
+                            ui.hyperlink_to("Open it on GitHub", url);
+                        }
+                    }
+                    Err(e) => {
+                        ui.colored_label(RED, format!("Posting the review failed: {e}"));
+                    }
+                }
+                dismiss = ui.small_button("✕").clicked();
+            });
+        }
+        if dismiss {
+            self.submit_message = None;
+        }
+        let Some(d) = &self.draft else { return };
+        let head = self.pr.head_oid.as_str();
+        let notes = d.items.iter().filter(|i| i.kind == ItemKind::Note).count();
+        let staged: Vec<_> = d
+            .items
+            .iter()
+            .filter(|i| i.kind == ItemKind::Comment && i.status != ItemStatus::Posted)
+            .collect();
+        let included = staged
+            .iter()
+            .filter(|i| i.status == ItemStatus::Pending)
+            .count();
+        let general: Vec<String> = d
+            .items
+            .iter()
+            .filter(|i| i.path.is_none())
+            .map(|i| i.body.clone())
+            .collect();
+        let verdict = d.verdict.clone();
+        let mut open_submit = false;
+        let mut show_agent = self.show_agent;
+        egui::Frame::group(ui.style())
+            .fill(tint(TEAL, ui.visuals().dark_mode))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Agent review").strong());
+                    match &verdict {
+                        Some(v) => {
+                            let color = match v.kind {
+                                VerdictKind::RequestChanges => ORANGE,
+                                _ => GREEN,
+                            };
+                            ui.label("recommends");
+                            ui.label(RichText::new(v.kind.label()).strong().color(color));
+                            if !head.is_empty() && v.commit != head {
+                                ui.colored_label(ORANGE, "(for an older commit)")
+                                    .on_hover_text(format!(
+                                        "Reviewed {}; the pull request is now at {}",
+                                        short(&v.commit),
+                                        short(head)
+                                    ));
+                            }
+                        }
+                        None => {
+                            ui.weak("no verdict yet");
+                        }
+                    }
+                    ui.separator();
+                    ui.label(format!(
+                        "{notes} notes · {} comments staged ({included} to post)",
+                        staged.len()
+                    ));
+                    ui.checkbox(&mut show_agent, "show in diff")
+                        .on_hover_text("Show the agent's notes and staged comments in the diff");
+                    if ui
+                        .button("Submit review…")
+                        .on_hover_text(
+                            "Choose the verdict, edit the text and comments, and post the review",
+                        )
+                        .clicked()
+                    {
+                        open_submit = true;
+                    }
+                });
+                let text_rows = verdict.as_ref().filter(|v| !v.body.is_empty()).is_some()
+                    || !general.is_empty();
+                if text_rows {
+                    egui::ScrollArea::vertical()
+                        .id_salt("agent-review")
+                        .max_height(140.0)
+                        .show(ui, |ui| {
+                            if let Some(v) = verdict.as_ref().filter(|v| !v.body.is_empty()) {
+                                ui.label(&v.body);
+                            }
+                            for g in &general {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.colored_label(TEAL, "note:");
+                                    ui.label(g);
+                                });
+                            }
+                        });
+                }
+            });
+        if show_agent != self.show_agent {
+            self.show_agent = show_agent;
+            self.rebuild_rows();
+        }
+        if open_submit {
+            self.open_submit_form();
+        }
+    }
+
+    fn open_submit_form(&mut self) {
+        let Some(d) = &self.draft else { return };
+        let (event, body) = match &d.verdict {
+            Some(v) => (
+                match v.kind {
+                    VerdictKind::Approve | VerdictKind::ApproveWithComment => "APPROVE",
+                    VerdictKind::RequestChanges => "REQUEST_CHANGES",
+                },
+                v.body.clone(),
+            ),
+            None => ("COMMENT", String::new()),
+        };
+        let comments = d
+            .items
+            .iter()
+            .filter(|i| i.kind == ItemKind::Comment && i.status != ItemStatus::Posted)
+            .map(|i| FormComment {
+                id: i.id.clone(),
+                include: i.status == ItemStatus::Pending,
+                location: i.location(),
+                body: i.body.clone(),
+                item: i.clone(),
+            })
+            .collect();
+        self.submit = Some(SubmitForm {
+            event,
+            body,
+            comments,
+            error: None,
+            busy: false,
+        });
+    }
+
+    fn submit_dialog(&mut self, ctx: &egui::Context) -> Option<DiffAction> {
+        let id = egui::Id::unique(("submit-review", self.key()));
+        let head = self.pr.head_oid.clone();
+        let own = self.pr.author_kind == AuthorKind::Viewer;
+        let (number, title) = (self.pr.number, self.pr.title.clone());
+        let form = self.submit.as_mut()?;
+        let mut close = false;
+        let mut confirm = false;
+        let response = egui::Modal::new(id)
+            .show(ctx, |ui| {
+                ui.set_width(640.0);
+                ui.heading(format!("Review #{number}"));
+                ui.label(RichText::new(&title).strong());
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.radio_value(&mut form.event, "APPROVE", "Approve");
+                    ui.radio_value(&mut form.event, "COMMENT", "Comment");
+                    ui.radio_value(&mut form.event, "REQUEST_CHANGES", "Request changes");
+                });
+                if own && form.event != "COMMENT" {
+                    ui.colored_label(
+                        ORANGE,
+                        "GitHub does not let you approve or request changes on your own pull request.",
+                    );
+                }
+                ui.add(
+                    egui::TextEdit::multiline(&mut form.body)
+                        .hint_text(if form.event == "APPROVE" {
+                            "Review text (optional)"
+                        } else {
+                            "Review text (required)"
+                        })
+                        .desired_rows(4)
+                        .desired_width(f32::INFINITY),
+                );
+                if !form.comments.is_empty() {
+                    ui.add_space(6.0);
+                    ui.label(RichText::new("Line comments").strong());
+                    egui::ScrollArea::vertical()
+                        .id_salt("submit-comments")
+                        .max_height(320.0)
+                        .show(ui, |ui| {
+                            for c in &mut form.comments {
+                                ui.horizontal(|ui| {
+                                    ui.checkbox(&mut c.include, RichText::new(&c.location).monospace());
+                                    if !head.is_empty() && c.item.commit != head {
+                                        ui.colored_label(ORANGE, "older commit").on_hover_text(
+                                            "Written for an earlier head commit of the pull request. \
+                                             GitHub posts it on that commit, where it may show as outdated.",
+                                        );
+                                    }
+                                });
+                                if c.include {
+                                    ui.add(
+                                        egui::TextEdit::multiline(&mut c.body)
+                                            .desired_rows(2)
+                                            .desired_width(f32::INFINITY),
+                                    );
+                                }
+                            }
+                        });
+                }
+                if let Some(e) = &form.error {
+                    ui.add_space(4.0);
+                    ui.colored_label(RED, e);
+                }
+                ui.add_space(8.0);
+                ui.separator();
+                ui.horizontal(|ui| {
+                    let n = form.comments.iter().filter(|c| c.include).count();
+                    let label = match form.event {
+                        "APPROVE" => "Approve",
+                        "REQUEST_CHANGES" => "Request changes",
+                        _ => "Comment",
+                    };
+                    let label = if n > 0 {
+                        format!("{label} with {n} line comment{}", if n == 1 { "" } else { "s" })
+                    } else {
+                        label.to_string()
+                    };
+                    if ui
+                        .add_enabled(!form.busy, egui::Button::new(label))
+                        .clicked()
+                    {
+                        confirm = true;
+                    }
+                    if ui
+                        .add_enabled(!form.busy, egui::Button::new("Cancel"))
+                        .clicked()
+                    {
+                        close = true;
+                    }
+                    if form.busy {
+                        ui.spinner();
+                    }
+                });
+            });
+        if response.should_close() && !form.busy {
+            close = true;
+        }
+        // Remember which staged comments were left out, so the choice sticks.
+        let choices: Vec<(String, bool)> = form
+            .comments
+            .iter()
+            .map(|c| (c.id.clone(), c.include))
+            .collect();
+        if close {
+            self.submit = None;
+            self.store_choices(&choices);
+            return None;
+        }
+        if !confirm {
+            return None;
+        }
+        match build_submission(number, &head, form) {
+            Ok((sub, ids)) => {
+                form.busy = true;
+                form.error = None;
+                Some(DiffAction::Submit(sub, ids))
+            }
+            Err(e) => {
+                form.error = Some(e);
+                None
+            }
+        }
+    }
+
+    /// Save the include / leave out choices of the submit form to the draft.
+    fn store_choices(&mut self, choices: &[(String, bool)]) {
+        for (id, include) in choices {
+            let want = if *include {
+                ItemStatus::Pending
+            } else {
+                ItemStatus::Skipped
+            };
+            let current = self
+                .draft
+                .as_ref()
+                .and_then(|d| d.items.iter().find(|i| i.id == *id))
+                .map(|i| i.status);
+            if current.is_some_and(|s| s != want && s != ItemStatus::Posted) {
+                self.update_item(id, |i| i.status = want);
+            }
+        }
+    }
+
     fn file_list(&mut self, ui: &mut egui::Ui) {
         let Some(Ok(diff)) = &self.diff else { return };
         let mut jump = None;
@@ -405,14 +897,10 @@ impl DiffWindow {
             area = area.vertical_scroll_offset(r as f32 * (row_h + spacing));
         }
         let mut click = None;
-        let threads: &[ReviewThread] = match &self.threads {
-            Some(Ok(t)) => t,
-            _ => &[],
-        };
         let pc = PaintCtx {
             diff,
             collapsed: &self.collapsed,
-            threads,
+            threads: &self.all,
             wrapped: &self.wrapped,
             open_threads: &self.open_threads,
             placement: &self.placement,
@@ -431,9 +919,119 @@ impl DiffWindow {
             Some(Click::ToggleFile(fi)) => self.toggle(fi),
             Some(Click::ToggleThread(ti)) => self.toggle_thread(ti),
             Some(Click::OpenUrl(url)) => ui.ctx().open_url(egui::OpenUrl::new_tab(url)),
+            Some(Click::ToggleInclude(id)) => {
+                let status = self
+                    .draft
+                    .as_ref()
+                    .and_then(|d| d.items.iter().find(|i| i.id == id))
+                    .map(|i| i.status);
+                let next = match status {
+                    Some(ItemStatus::Pending) => Some(ItemStatus::Skipped),
+                    Some(ItemStatus::Skipped) => Some(ItemStatus::Pending),
+                    _ => None,
+                };
+                if let Some(next) = next {
+                    self.update_item(&id, |i| i.status = next);
+                }
+            }
             None => {}
         }
     }
+}
+
+/// Check the submit form and turn it into a review to post.
+fn build_submission(
+    number: u64,
+    head: &str,
+    form: &SubmitForm,
+) -> Result<(ReviewSubmission, Vec<String>), String> {
+    let body = form.body.trim().to_string();
+    if body.is_empty() && form.event != "APPROVE" {
+        return Err("This kind of review needs a text.".into());
+    }
+    let chosen: Vec<&FormComment> = form.comments.iter().filter(|c| c.include).collect();
+    if let Some(c) = chosen.iter().find(|c| c.body.trim().is_empty()) {
+        return Err(format!("The comment on {} is empty.", c.location));
+    }
+    // A review is posted on one commit; the comments' lines refer to theirs.
+    let mut commits: Vec<&str> = chosen.iter().map(|c| c.item.commit.as_str()).collect();
+    commits.sort_unstable();
+    commits.dedup();
+    let commit = match commits.as_slice() {
+        [] => head.to_string(),
+        [one] => one.to_string(),
+        _ => {
+            return Err(
+                "The chosen comments were written for different commits of the \
+                        pull request; leave out the older ones or have the agent redo them."
+                    .into(),
+            );
+        }
+    };
+    if commit.is_empty() {
+        return Err("The pull request's head commit is unknown; refresh the list.".into());
+    }
+    let comments = chosen
+        .iter()
+        .filter_map(|c| {
+            Some(SubmitComment {
+                path: c.item.path.clone()?,
+                line: c.item.line?,
+                start_line: c.item.start_line,
+                side: c.item.side.api_name(),
+                body: c.body.trim().to_string(),
+            })
+        })
+        .collect();
+    let ids = chosen.iter().map(|c| c.id.clone()).collect();
+    Ok((
+        ReviewSubmission {
+            number,
+            commit,
+            event: form.event,
+            body,
+            comments,
+        },
+        ids,
+    ))
+}
+
+/// A draft item on a file as a thread, so it is placed like GitHub's.
+fn item_thread(item: &agent::DraftItem, head: &str) -> ReviewThread {
+    let who = match item.kind {
+        ItemKind::Note => "agent note",
+        ItemKind::Comment => "staged comment",
+    };
+    ReviewThread {
+        path: item.path.clone().unwrap_or_default(),
+        line: item.line,
+        start_line: item.start_line,
+        left_side: item.side == agent::Side::Old,
+        file_level: item.line.is_none(),
+        is_resolved: item.status == ItemStatus::Posted,
+        // Line numbers of another commit may not match this diff.
+        is_outdated: !head.is_empty() && item.commit != head,
+        comments: vec![ReviewComment {
+            author: who.to_string(),
+            body: item.body.clone(),
+            created_at: item.created_at.clone(),
+            url: String::new(),
+        }],
+        agent: Some(AgentRef {
+            id: item.id.clone(),
+            kind: item.kind,
+            status: item.status,
+        }),
+    }
+}
+
+fn short(oid: &str) -> &str {
+    &oid[..oid.len().min(8)]
+}
+
+fn tint(c: Color32, dark: bool) -> Color32 {
+    let a = if dark { 45 } else { 35 };
+    Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
 }
 
 pub fn diff_key(repo: &RepoEntry, number: u64) -> String {
@@ -493,12 +1091,30 @@ fn thread_where(t: &ReviewThread, placed_on_line: bool, show_path: bool) -> Stri
         }
     }
     if t.is_outdated {
-        parts.push("outdated".to_string());
+        parts.push(if t.agent.is_some() {
+            "older commit".to_string()
+        } else {
+            "outdated".to_string()
+        });
     }
     if t.is_resolved {
-        parts.push("resolved".to_string());
+        parts.push(if t.agent.is_some() {
+            "posted".to_string()
+        } else {
+            "resolved".to_string()
+        });
     }
     parts.join(" · ")
+}
+
+/// The color of a thread: purple for GitHub's, teal for agent notes, orange
+/// for staged comments.
+fn thread_color(t: &ReviewThread) -> Color32 {
+    match &t.agent {
+        None => PURPLE,
+        Some(a) if a.kind == ItemKind::Note => TEAL,
+        Some(_) => ORANGE,
+    }
 }
 
 /// Draw one row; returns what a click on it asks for.
@@ -508,10 +1124,6 @@ fn paint_row(ui: &mut egui::Ui, pc: &PaintCtx, row: Row) -> Option<Click> {
     let text_color = visuals.text_color();
     let weak = visuals.weak_text_color();
     let dark = visuals.dark_mode;
-    let tint = |c: Color32| {
-        let a = if dark { 45 } else { 35 };
-        Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
-    };
 
     let mut job = LayoutJob::default();
     let add = |job: &mut LayoutJob, text: &str, color: Color32| {
@@ -543,6 +1155,7 @@ fn paint_row(ui: &mut egui::Ui, pc: &PaintCtx, row: Row) -> Option<Click> {
         }
         Row::Thread(ti) => {
             let t = &pc.threads[ti];
+            let color = thread_color(t);
             let arrow = if pc.open_threads.contains(&ti) {
                 "▼"
             } else {
@@ -550,49 +1163,65 @@ fn paint_row(ui: &mut egui::Ui, pc: &PaintCtx, row: Row) -> Option<Click> {
             };
             let on_line = pc.placement.at_line.values().any(|v| v.contains(&ti));
             let show_path = pc.placement.elsewhere.contains(&ti);
-            let n = t.comments.len();
-            let who = t.comments.first().map(|c| c.author.as_str()).unwrap_or("");
             add(&mut job, COMMENT_INDENT, weak);
-            add(
-                &mut job,
-                &format!(
-                    "{arrow} 💬 {who}{} ",
-                    if n > 1 {
+            let faded = t.is_resolved || t.is_outdated;
+            let head = match &t.agent {
+                None => {
+                    let n = t.comments.len();
+                    let who = t.comments.first().map(|c| c.author.as_str()).unwrap_or("");
+                    let more = if n > 1 {
                         format!(" +{} more", n - 1)
                     } else {
                         String::new()
-                    }
-                ),
-                if t.is_resolved || t.is_outdated {
-                    weak
-                } else {
-                    PURPLE
-                },
-            );
+                    };
+                    format!("{arrow} 💬 {who}{more} ")
+                }
+                Some(a) if a.kind == ItemKind::Note => format!("{arrow} agent note "),
+                Some(a) => {
+                    let state = match a.status {
+                        ItemStatus::Pending => "to post",
+                        ItemStatus::Skipped => "left out",
+                        ItemStatus::Posted => "posted",
+                    };
+                    format!("{arrow} staged comment ({state}) ")
+                }
+            };
+            add(&mut job, &head, if faded { weak } else { color });
             add(&mut job, &thread_where(t, on_line, show_path), weak);
-            (Some(tint(PURPLE)), Sense::click())
+            (Some(tint(color, dark)), Sense::click())
         }
         Row::Comment(ti, ci) => {
-            let c = &pc.threads[ti].comments[ci];
+            let t = &pc.threads[ti];
+            let c = &t.comments[ci];
+            let color = thread_color(t);
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs() as i64)
                 .unwrap_or(0);
             add(&mut job, COMMENT_INDENT, weak);
-            add(&mut job, "│ ", PURPLE);
+            add(&mut job, "│ ", color);
             add(&mut job, &c.author, visuals.strong_text_color());
             add(
                 &mut job,
                 &format!("  {}", crate::pr_dialog::since(&c.created_at, now)),
                 weak,
             );
-            (Some(tint(PURPLE)), Sense::click())
+            if let Some(a) = &t.agent {
+                let hint = match (a.kind, a.status) {
+                    (ItemKind::Comment, ItemStatus::Pending) => "  (click to leave it out)",
+                    (ItemKind::Comment, ItemStatus::Skipped) => "  (click to include it)",
+                    _ => "",
+                };
+                add(&mut job, hint, weak);
+            }
+            (Some(tint(color, dark)), Sense::click())
         }
         Row::Body(ti, ci, li) => {
+            let color = thread_color(&pc.threads[ti]);
             add(&mut job, COMMENT_INDENT, weak);
-            add(&mut job, "│ ", PURPLE);
+            add(&mut job, "│ ", color);
             add(&mut job, &pc.wrapped[ti][ci][li], text_color);
-            (Some(tint(PURPLE)), Sense::hover())
+            (Some(tint(color, dark)), Sense::hover())
         }
         Row::Note(note) => {
             add(&mut job, &format!("    {note}"), weak);
@@ -600,7 +1229,7 @@ fn paint_row(ui: &mut egui::Ui, pc: &PaintCtx, row: Row) -> Option<Click> {
         }
         Row::Hunk(fi, hi) => {
             add(&mut job, &diff.files[fi].hunks[hi].header, BLUE);
-            (Some(tint(BLUE)), Sense::hover())
+            (Some(tint(BLUE, dark)), Sense::hover())
         }
         Row::Line(fi, hi, li) => {
             let l = &diff.files[fi].hunks[hi].lines[li];
@@ -614,8 +1243,8 @@ fn paint_row(ui: &mut egui::Ui, pc: &PaintCtx, row: Row) -> Option<Click> {
                 weak,
             );
             let (marker, bg) = match l.kind {
-                LineKind::Added => ("+", Some(tint(GREEN))),
-                LineKind::Removed => ("-", Some(tint(RED))),
+                LineKind::Added => ("+", Some(tint(GREEN, dark))),
+                LineKind::Removed => ("-", Some(tint(RED, dark))),
                 LineKind::Context => (" ", None),
                 LineKind::NoNewline => ("", None),
             };
@@ -646,8 +1275,21 @@ fn paint_row(ui: &mut egui::Ui, pc: &PaintCtx, row: Row) -> Option<Click> {
     if !clickable {
         return None;
     }
+    // Comment headers of agent items act on the draft instead of opening a URL.
+    let agent = match row {
+        Row::Comment(ti, _) => pc.threads[ti].agent.as_ref(),
+        _ => None,
+    };
+    let toggles_include =
+        agent.is_some_and(|a| a.kind == ItemKind::Comment && a.status != ItemStatus::Posted);
+    if matches!(row, Row::Comment(..)) && agent.is_some() && !toggles_include {
+        return None;
+    }
     let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
     let response = match row {
+        Row::Comment(..) if toggles_include => {
+            response.on_hover_text("Include this comment in the review, or leave it out")
+        }
         Row::Comment(..) => response.on_hover_text("Open this comment on GitHub"),
         Row::Thread(_) => response.on_hover_text("Show or hide this thread"),
         _ => response,
@@ -658,7 +1300,72 @@ fn paint_row(ui: &mut egui::Ui, pc: &PaintCtx, row: Row) -> Option<Click> {
     match row {
         Row::File(fi) => Some(Click::ToggleFile(fi)),
         Row::Thread(ti) => Some(Click::ToggleThread(ti)),
-        Row::Comment(ti, ci) => Some(Click::OpenUrl(pc.threads[ti].comments[ci].url.clone())),
+        Row::Comment(ti, ci) => match agent {
+            Some(a) => Some(Click::ToggleInclude(a.id.clone())),
+            None => Some(Click::OpenUrl(pc.threads[ti].comments[ci].url.clone())),
+        },
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn form(event: &'static str, body: &str, comments: Vec<FormComment>) -> SubmitForm {
+        SubmitForm {
+            event,
+            body: body.into(),
+            comments,
+            error: None,
+            busy: false,
+        }
+    }
+
+    fn comment(id: &str, commit: &str, include: bool) -> FormComment {
+        FormComment {
+            id: id.into(),
+            include,
+            location: "a.rs:3".into(),
+            body: "Text".into(),
+            item: agent::DraftItem {
+                id: id.into(),
+                kind: ItemKind::Comment,
+                path: Some("a.rs".into()),
+                line: Some(3),
+                start_line: None,
+                side: agent::Side::Old,
+                body: "Text".into(),
+                commit: commit.into(),
+                status: ItemStatus::Pending,
+                created_at: String::new(),
+            },
+        }
+    }
+
+    #[test]
+    fn builds_submissions() {
+        assert!(build_submission(1, "h", &form("COMMENT", " ", vec![])).is_err());
+        let (s, ids) = build_submission(1, "h", &form("APPROVE", "", vec![])).unwrap();
+        assert_eq!((s.commit.as_str(), s.event), ("h", "APPROVE"));
+        assert!(ids.is_empty());
+
+        let f = form(
+            "REQUEST_CHANGES",
+            "Fix",
+            vec![comment("c1", "old", true), comment("c2", "h", false)],
+        );
+        let (s, ids) = build_submission(1, "h", &f).unwrap();
+        // Posted on the commit the chosen comment was written for.
+        assert_eq!(s.commit, "old");
+        assert_eq!(ids, vec!["c1"]);
+        assert_eq!(s.comments[0].side, "LEFT");
+
+        let f = form(
+            "COMMENT",
+            "x",
+            vec![comment("c1", "old", true), comment("c2", "h", true)],
+        );
+        assert!(build_submission(1, "h", &f).is_err());
     }
 }

@@ -87,11 +87,53 @@ Config (repo list, auto-refresh interval, git-fetch toggle) is stored in
 cargo run --release
 ```
 
+## Agent reviews
+
+`ghvisualize-agent` lets an agent (or a script, or a person) prepare a
+review of a pull request for you. It never posts anything to GitHub: it
+writes a local draft that the pull request's diff window in ghvisualize
+shows, live, while the agent works. You decide what gets posted.
+
+```sh
+cd path/to/clone          # or pass -C path/to/clone
+ghvisualize-agent show 123                       # PR, open threads, numbered diff
+ghvisualize-agent note 123 --body "Overall this moves parsing into one place."
+ghvisualize-agent note 123 --file src/lib.rs --line 40 --body "Hot path: allocates per call."
+ghvisualize-agent comment 123 --file src/lib.rs --start-line 40 --line 44 \
+    --body "This can panic on empty input; return an error instead?"
+ghvisualize-agent comment 123 --file src/old.rs --line 12 --side old --body "Why remove this check?"
+ghvisualize-agent verdict 123 request-changes --body-file review.md
+ghvisualize-agent list 123                       # or --json; remove 123 c3; clear 123
+```
+
+- **Notes** are for you only: about the change in general, a file or lines.
+- **Comments** are staged for posting on lines of the diff. The tool checks
+  that the lines are in the diff (GitHub refuses comments elsewhere); `show`
+  prints every line with its old and new number.
+- **The verdict** is `approve`, `approve-with-comment` or `request-changes`
+  with its text.
+
+In the diff window the draft appears as an "Agent review" panel with the
+recommendation and general notes, and inline: teal agent notes and orange
+staged comments below their lines. Click a staged comment's header line to
+leave it out or include it again. **Submit review…** opens a dialog with the
+verdict (approve, comment, request changes), the review text and the staged
+comments, all editable, and posts them as one GitHub review. Posted comments
+are marked in the draft and show up as GitHub threads. Items written for an
+older head commit are flagged; GitHub posts them on that commit.
+
+Drafts live in `~/.local/share/ghvisualize/reviews/<host>/<owner>/<repo>/<PR>.json`
+(`GHVISUALIZE_REVIEWS_DIR` overrides it; on Windows under `%APPDATA%`). The
+Flatpak reads the same directory, so a `ghvisualize-agent` installed on the
+host works with it; inside Flatpak the tool runs as `flatpak run
+--command=ghvisualize-agent org.radiotube.ghvisualize`. The snap keeps drafts
+in its own data directory and ships the tool as `ghvisualize.agent`.
+
 ## Installing
 
 ```sh
 cargo build --release
-sudo ./install.sh                 # binary, desktop file and icons under /usr/local
+sudo ./install.sh                 # binaries, desktop file and icons under /usr/local
 sudo DESTDIR=/ ./install.sh       # ... or under /usr
 ```
 

@@ -102,7 +102,7 @@ jobs:
           VERSION: ${{ inputs.version }}
         run: |
           mkdir -p "ghvisualize-${VERSION}"
-          cp target/release/ghvisualize LICENSE README.md "ghvisualize-${VERSION}/"
+          cp target/release/ghvisualize target/release/ghvisualize-agent LICENSE README.md "ghvisualize-${VERSION}/"
           tar -czf "ghvisualize-${VERSION}-linux-x86_64.tar.gz" "ghvisualize-${VERSION}/"
 
       - name: Upload artifact

@@ -197,6 +197,16 @@ pub struct ReviewThread {
     /// The code it was written on has changed since.
     pub is_outdated: bool,
     pub comments: Vec<ReviewComment>,
+    /// Set for an agent's note or staged comment from a review draft.
+    pub agent: Option<AgentRef>,
+}
+
+/// The draft item a thread was made from.
+#[derive(Debug, Clone)]
+pub struct AgentRef {
+    pub id: String,
+    pub kind: crate::agent::ItemKind,
+    pub status: crate::agent::ItemStatus,
 }
 
 #[derive(Debug, Clone, Default)]
