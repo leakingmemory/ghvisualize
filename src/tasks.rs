@@ -1,6 +1,7 @@
 //! Review tasks: agent drafts that wait for the reviewer's decision, listed
 //! in the main window so they can be opened, submitted or discarded there.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -16,6 +17,9 @@ const TEAL: Color32 = Color32::from_rgb(40, 165, 165);
 
 /// How often the drafts directory is looked at.
 const SCAN_EVERY: Duration = Duration::from_secs(2);
+/// How often GitHub is asked whether a task's pull request was reviewed,
+/// merged or closed outside ghvisualize.
+const CHECK_EVERY: Duration = Duration::from_secs(300);
 
 #[derive(Clone)]
 pub struct Task {
@@ -49,6 +53,8 @@ pub struct TaskList {
     confirm_discard: Option<PathBuf>,
     pub error: Option<String>,
     expanded: bool,
+    /// When each task's pull request was last checked on GitHub.
+    checked: HashMap<PathBuf, Instant>,
 }
 
 impl TaskList {
@@ -65,6 +71,30 @@ impl TaskList {
             self.scan(monitored);
         }
         ctx.request_repaint_after(SCAN_EVERY);
+    }
+
+    /// Look at the drafts again on the next frame.
+    pub fn rescan(&mut self) {
+        self.scanned = None;
+    }
+
+    /// Tasks whose pull request should be checked on GitHub now (new ones
+    /// and those not checked for a while); they count as checked from now.
+    pub fn due_checks(&mut self) -> Vec<Task> {
+        let due: Vec<Task> = self
+            .tasks
+            .iter()
+            .filter(|t| {
+                self.checked
+                    .get(&t.path)
+                    .is_none_or(|c| c.elapsed() >= CHECK_EVERY)
+            })
+            .cloned()
+            .collect();
+        for t in &due {
+            self.checked.insert(t.path.clone(), Instant::now());
+        }
+        due
     }
 
     pub fn scan(&mut self, monitored: &[RepoEntry]) {

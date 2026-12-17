@@ -30,6 +30,9 @@ pub struct ReviewDraft {
     pub verdict: Option<Verdict>,
     #[serde(default)]
     pub items: Vec<DraftItem>,
+    /// What the reviewer did with the last recommendation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<Outcome>,
     /// Number used for the next item's id.
     #[serde(default)]
     pub next_id: u32,
@@ -84,6 +87,23 @@ pub struct Verdict {
     pub commit: String,
     #[serde(default)]
     pub created_at: String,
+}
+
+/// How a draft was settled: by a review posted from ghvisualize, or by
+/// something that happened on GitHub.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Outcome {
+    /// APPROVE, COMMENT or REQUEST_CHANGES for a review posted from
+    /// ghvisualize; "reviewed on GitHub (<state>)", "merged" or "closed"
+    /// otherwise.
+    pub action: String,
+    /// The verdict the agent had recommended, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommended: Option<VerdictKind>,
+    /// The posted review, when there is one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    pub at: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -202,6 +222,100 @@ impl ReviewDraft {
 
     pub fn is_empty(&self) -> bool {
         self.verdict.is_none() && self.items.is_empty()
+    }
+
+    /// A review was posted: the comments in `posted` are marked posted, every
+    /// other staged comment left out, and the verdict replaced by the outcome
+    /// (whatever the reviewer chose, recommended or not).
+    pub fn record_submission(&mut self, posted: &[String], event: &str, url: &str) {
+        for i in &mut self.items {
+            if i.kind != ItemKind::Comment || i.status == ItemStatus::Posted {
+                continue;
+            }
+            i.status = if posted.contains(&i.id) {
+                ItemStatus::Posted
+            } else {
+                ItemStatus::Skipped
+            };
+        }
+        self.settle(event, Some(url).filter(|u| !u.is_empty()));
+    }
+
+    /// The pull request was dealt with outside ghvisualize (reviewed on
+    /// GitHub, merged or closed): nothing waits for a decision any more.
+    pub fn settle_elsewhere(&mut self, action: &str, url: Option<&str>) {
+        for i in &mut self.items {
+            if i.kind == ItemKind::Comment && i.status == ItemStatus::Pending {
+                i.status = ItemStatus::Skipped;
+            }
+        }
+        self.settle(action, url);
+    }
+
+    fn settle(&mut self, action: &str, url: Option<&str>) {
+        self.outcome = Some(Outcome {
+            action: action.to_string(),
+            recommended: self.verdict.take().map(|v| v.kind),
+            url: url.map(String::from),
+            at: now_utc(),
+        });
+    }
+
+    /// Settle the draft if GitHub shows it was dealt with: the pull request
+    /// was merged or closed, or the reviewer submitted a review there after
+    /// the open decision was asked for. `viewer_reviews` holds (submitted at,
+    /// state, URL). Returns true when the draft changed.
+    pub fn settle_from_github(
+        &mut self,
+        pr_state: &str,
+        viewer_reviews: &[(String, String, String)],
+    ) -> bool {
+        let Some(since) = self
+            .open_since()
+            .and_then(crate::model::parse_utc_timestamp)
+        else {
+            return false;
+        };
+        match pr_state {
+            "MERGED" => self.settle_elsewhere("merged", None),
+            "CLOSED" => self.settle_elsewhere("closed", None),
+            _ => {
+                let newer = viewer_reviews
+                    .iter()
+                    .filter(|(at, _, _)| {
+                        crate::model::parse_utc_timestamp(at).is_some_and(|t| t >= since)
+                    })
+                    .max_by(|a, b| a.0.cmp(&b.0));
+                let Some((_, state, url)) = newer else {
+                    return false;
+                };
+                let state = state.to_lowercase().replace('_', " ");
+                self.settle_elsewhere(
+                    &format!("reviewed on GitHub ({state})"),
+                    Some(url).filter(|u| !u.is_empty()).map(String::as_str),
+                );
+            }
+        }
+        true
+    }
+
+    /// When the decision that is still open was asked for: the verdict's or
+    /// the newest pending comment's time. None when nothing is open.
+    pub fn open_since(&self) -> Option<&str> {
+        if !self.needs_decision() {
+            return None;
+        }
+        self.verdict
+            .iter()
+            .map(|v| v.created_at.as_str())
+            .chain(
+                self.items
+                    .iter()
+                    .filter(|i| i.kind == ItemKind::Comment && i.status == ItemStatus::Pending)
+                    .map(|i| i.created_at.as_str()),
+            )
+            .filter(|t| !t.is_empty())
+            .min()
     }
 
     /// Something waits for the reviewer's decision: a verdict, or staged
@@ -552,6 +666,111 @@ diff --git a/src/a.rs b/src/a.rs
         assert!(found[0].1.needs_decision());
         assert!(!found[1].1.needs_decision());
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn settles_drafts() {
+        let repo = RepoEntry {
+            path: String::new(),
+            host: "h".into(),
+            owner: "o".into(),
+            name: "r".into(),
+        };
+        let item = |kind| DraftItem {
+            id: String::new(),
+            kind,
+            path: Some("a.rs".into()),
+            line: Some(1),
+            start_line: None,
+            side: Side::New,
+            body: "x".into(),
+            commit: "c".into(),
+            status: ItemStatus::Pending,
+            created_at: "2026-12-17T10:00:00Z".into(),
+        };
+        let fresh = || {
+            let mut d = ReviewDraft::new(&repo, 1);
+            d.add(item(ItemKind::Comment)); // c1: posted
+            d.add(item(ItemKind::Comment)); // c2: unticked in the dialog
+            d.add(item(ItemKind::Note)); // n3
+            d.verdict = Some(Verdict {
+                kind: VerdictKind::RequestChanges,
+                body: "b".into(),
+                commit: "c".into(),
+                created_at: "2026-12-17T09:00:00Z".into(),
+            });
+            d
+        };
+
+        let mut d = fresh();
+        assert!(d.needs_decision());
+        assert_eq!(d.open_since(), Some("2026-12-17T09:00:00Z"));
+        // The reviewer approved although the agent recommended changes.
+        d.record_submission(&["c1".to_string()], "APPROVE", "https://x");
+        assert!(!d.needs_decision());
+        assert_eq!(d.open_since(), None);
+        assert_eq!(d.items[0].status, ItemStatus::Posted);
+        assert_eq!(d.items[1].status, ItemStatus::Skipped);
+        assert_eq!(d.items[2].status, ItemStatus::Pending);
+        let o = d.outcome.as_ref().unwrap();
+        assert_eq!(o.action, "APPROVE");
+        assert_eq!(o.recommended, Some(VerdictKind::RequestChanges));
+        assert_eq!(o.url.as_deref(), Some("https://x"));
+
+        let mut d = fresh();
+        d.settle_elsewhere("merged", None);
+        assert!(!d.needs_decision());
+        assert!(
+            d.items
+                .iter()
+                .all(|i| i.kind == ItemKind::Note || i.status == ItemStatus::Skipped)
+        );
+        assert_eq!(d.outcome.unwrap().action, "merged");
+    }
+
+    #[test]
+    fn settles_from_github() {
+        let repo = RepoEntry {
+            path: String::new(),
+            host: "h".into(),
+            owner: "o".into(),
+            name: "r".into(),
+        };
+        let fresh = || {
+            let mut d = ReviewDraft::new(&repo, 1);
+            d.verdict = Some(Verdict {
+                kind: VerdictKind::Approve,
+                body: String::new(),
+                commit: "c".into(),
+                created_at: "2026-12-17T10:00:00Z".into(),
+            });
+            d
+        };
+        let review = |at: &str, state: &str| (at.to_string(), state.to_string(), "u".to_string());
+
+        // Still open, and your only review is older than the draft.
+        let mut d = fresh();
+        assert!(!d.settle_from_github("OPEN", &[review("2026-12-17T09:00:00Z", "APPROVED")]));
+        assert!(d.needs_decision());
+        // You reviewed on GitHub afterwards (differently from the advice).
+        assert!(d.settle_from_github(
+            "OPEN",
+            &[
+                review("2026-12-17T09:00:00Z", "APPROVED"),
+                review("2026-12-17T11:00:00Z", "CHANGES_REQUESTED"),
+            ]
+        ));
+        assert!(!d.needs_decision());
+        assert_eq!(
+            d.outcome.as_ref().unwrap().action,
+            "reviewed on GitHub (changes requested)"
+        );
+        // Nothing open any more: nothing to settle.
+        assert!(!d.settle_from_github("MERGED", &[]));
+
+        let mut d = fresh();
+        assert!(d.settle_from_github("CLOSED", &[]));
+        assert_eq!(d.outcome.unwrap().action, "closed");
     }
 
     #[test]

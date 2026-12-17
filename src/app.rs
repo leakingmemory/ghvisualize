@@ -33,7 +33,7 @@ enum Msg {
     ReviewThreads(String, Result<Vec<crate::model::ReviewThread>, String>),
     /// A review was posted from the diff window with this key (its URL), with
     /// the ids of the draft items it posted.
-    ReviewSubmitted(String, Result<String, String>, Vec<String>),
+    ReviewSubmitted(String, Result<String, String>, Vec<String>, &'static str),
     /// Submitted reviews for the diff window with this key.
     Reviews(String, Result<Vec<crate::model::Review>, String>),
     /// A thread, comment or review action finished in that diff window.
@@ -41,6 +41,8 @@ enum Msg {
     /// A review task's pull request was fetched; open its diff window (and
     /// the submit dialog when the flag is set).
     TaskPullRequest(RepoEntry, u64, Result<PullRequest, String>, bool),
+    /// GitHub's view of a review task's pull request (draft file, number).
+    TaskReviewState(PathBuf, u64, Result<backend::ReviewState, String>),
 }
 
 const ADD_SHORTCUT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::O);
@@ -187,10 +189,10 @@ impl App {
                         w.set_threads(result);
                     }
                 }
-                Msg::ReviewSubmitted(key, result, ids) => {
+                Msg::ReviewSubmitted(key, result, ids, event) => {
                     let ok = result.is_ok();
                     if let Some(idx) = self.diff_windows.iter().position(|w| w.key() == key) {
-                        self.diff_windows[idx].submitted(result, &ids);
+                        self.diff_windows[idx].submitted(result, &ids, event);
                         if ok {
                             // Show the posted comments as GitHub threads.
                             self.fetch_threads(idx, ctx);
@@ -233,6 +235,27 @@ impl App {
                             }
                         }
                         Err(e) => self.message = Some((e, true)),
+                    }
+                }
+                Msg::TaskReviewState(path, number, result) => {
+                    // Failures are retried at the next check.
+                    let Ok(state) = result else { continue };
+                    let settled = crate::agent::load(&path).and_then(|d| {
+                        let Some(mut d) = d else { return Ok(None) };
+                        if !d.settle_from_github(&state.state, &state.viewer_reviews) {
+                            return Ok(None);
+                        }
+                        let action = d.outcome.as_ref().map(|o| o.action.clone());
+                        crate::agent::save(&path, &mut d).map(|()| action)
+                    });
+                    match settled {
+                        Ok(Some(action)) => {
+                            self.message =
+                                Some((format!("Review task #{number} closed: {action}."), false));
+                            self.tasks.rescan();
+                        }
+                        Ok(None) => {}
+                        Err(e) => self.message = Some((format!("{e:#}"), true)),
                     }
                 }
                 Msg::PullRequestDiff(key, result) => {
@@ -380,7 +403,7 @@ impl App {
                     std::thread::spawn(move || {
                         let result =
                             backend::submit_review(&repo, &review).map_err(|e| format!("{e:#}"));
-                        let _ = tx.send(Msg::ReviewSubmitted(key, result, ids));
+                        let _ = tx.send(Msg::ReviewSubmitted(key, result, ids, review.event));
                         ctx.request_repaint();
                     });
                 }
@@ -942,6 +965,16 @@ impl eframe::App for App {
 
         egui::Panel::top("menu").show(ui, |ui| self.menu_bar(ui));
         self.tasks.scan_if_due(&self.config.repos, ctx);
+        for task in self.tasks.due_checks() {
+            let tx = self.tx.clone();
+            let ctx = ctx.clone();
+            std::thread::spawn(move || {
+                let result = backend::fetch_review_state(&task.repo, task.number)
+                    .map_err(|e| format!("{e:#}"));
+                let _ = tx.send(Msg::TaskReviewState(task.path, task.number, result));
+                ctx.request_repaint();
+            });
+        }
         if !self.tasks.tasks.is_empty() || self.tasks.error.is_some() {
             let action = egui::Panel::top("review-tasks")
                 .show(ui, |ui| self.tasks.show(ui))

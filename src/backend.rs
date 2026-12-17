@@ -617,6 +617,75 @@ fn parse_reviews(nodes: &Value) -> Vec<Review> {
         .collect()
 }
 
+const REVIEW_STATE_QUERY: &str = r#"
+query($owner: String!, $name: String!, $number: Int!) {
+  viewer { login }
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      state
+      reviews(last: 50) { nodes { author { login } state submittedAt url } }
+    }
+  }
+}"#;
+
+/// Whether a pull request is still open, and the reviews the signed-in user
+/// submitted on it.
+#[derive(Debug, Clone, Default)]
+pub struct ReviewState {
+    /// OPEN, CLOSED or MERGED.
+    pub state: String,
+    /// The viewer's submitted reviews: (submitted at, state, URL).
+    pub viewer_reviews: Vec<(String, String, String)>,
+}
+
+pub fn fetch_review_state(repo: &RepoEntry, number: u64) -> Result<ReviewState> {
+    let q = format!("query={REVIEW_STATE_QUERY}");
+    let (o, n) = (
+        format!("owner={}", repo.owner),
+        format!("name={}", repo.name),
+    );
+    let num = format!("number={number}");
+    let args = [
+        "api",
+        "graphql",
+        "--hostname",
+        &repo.host,
+        "-f",
+        &q,
+        "-f",
+        &o,
+        "-f",
+        &n,
+        "-F",
+        &num,
+    ];
+    let v = gh_json(&repo.host, &args)?;
+    if let Some(errs) = v["errors"].as_array().filter(|e| !e.is_empty()) {
+        bail!("{}", errs[0]["message"].as_str().unwrap_or("GraphQL error"));
+    }
+    Ok(parse_review_state(&v))
+}
+
+fn parse_review_state(v: &Value) -> ReviewState {
+    let viewer = v["data"]["viewer"]["login"].as_str().unwrap_or("");
+    let pr = &v["data"]["repository"]["pullRequest"];
+    let s = |v: &Value| v.as_str().unwrap_or_default().to_string();
+    ReviewState {
+        state: s(&pr["state"]),
+        viewer_reviews: pr["reviews"]["nodes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|r| {
+                !viewer.is_empty()
+                    && r["author"]["login"].as_str() == Some(viewer)
+                    && r["state"].as_str() != Some("PENDING")
+            })
+            .map(|r| (s(&r["submittedAt"]), s(&r["state"]), s(&r["url"])))
+            .collect(),
+    }
+}
+
 /// Something to do about a review thread, comment or review on GitHub.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ThreadOp {
@@ -1752,6 +1821,25 @@ mod live {
                 count(AuthorKind::Bot)
             )
         );
+    }
+
+    /// Fetches a PR's review state and decides, on an in-memory copy of its
+    /// draft, whether the task would be settled. Writes nothing.
+    /// REPO_DIR=<clone> PR=<number>.
+    #[test]
+    #[ignore]
+    fn live_review_state() {
+        let dir = std::env::var("REPO_DIR").unwrap();
+        let number: u64 = std::env::var("PR").unwrap().parse().unwrap();
+        let r = super::resolve_clone(std::path::Path::new(&dir)).unwrap();
+        let st = super::fetch_review_state(&r, number).unwrap();
+        println!("state {} viewer reviews {:?}", st.state, st.viewer_reviews);
+        let path = crate::agent::draft_path(&r, number).unwrap();
+        if let Some(mut d) = crate::agent::load(&path).unwrap() {
+            println!("open since {:?}", d.open_since());
+            let settled = d.settle_from_github(&st.state, &st.viewer_reviews);
+            println!("would settle: {settled} {:?}", d.outcome);
+        }
     }
 
     /// Reads threads and reviews, and sends every thread action a made-up id:

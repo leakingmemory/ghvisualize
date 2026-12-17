@@ -653,6 +653,22 @@ fn describe_draft(d: &ReviewDraft, head: Option<&str>) -> String {
             let _ = writeln!(out, "verdict: (none)");
         }
     }
+    if let Some(o) = &d.outcome {
+        let recommended = o
+            .recommended
+            .map(|k| format!(", recommended {}", k.name()))
+            .unwrap_or_default();
+        let _ = writeln!(
+            out,
+            "outcome: {} at {}{recommended}{}",
+            o.action,
+            o.at,
+            o.url
+                .as_deref()
+                .map(|u| format!(" {u}"))
+                .unwrap_or_default()
+        );
+    }
     for i in &d.items {
         let kind = match i.kind {
             ItemKind::Note => "note",

@@ -308,20 +308,15 @@ impl DiffWindow {
     }
 
     /// A review was posted (or failed). Marks the posted items in the draft.
-    pub fn submitted(&mut self, result: Result<String, String>, ids: &[String]) {
+    pub fn submitted(&mut self, result: Result<String, String>, ids: &[String], event: &str) {
         match result {
             Ok(url) => {
                 self.submit = None;
                 if let Some(path) = self.draft_path.clone() {
                     let r = agent::load(&path).and_then(|d| match d {
                         Some(mut d) => {
-                            for id in ids {
-                                if let Some(i) = d.item_mut(id) {
-                                    i.status = ItemStatus::Posted;
-                                }
-                            }
-                            // The verdict has been acted on.
-                            d.verdict = None;
+                            // Settled, whatever was chosen: the task is done.
+                            d.record_submission(ids, event, &url);
                             agent::save(&path, &mut d)
                         }
                         None => Ok(()),

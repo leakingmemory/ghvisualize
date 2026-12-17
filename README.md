@@ -132,7 +132,12 @@ neither posted nor left out) is a **review task** in a list above the
 repository table, newest first: repository, PR, recommended verdict and
 counts. **Review** opens the PR's diff with the draft, **Submit…** goes
 straight to the submit dialog, and 🗑 discards the draft without posting
-anything. A task disappears once its review is submitted.
+anything. A task disappears as soon as it is acted on, whatever you choose:
+submitting any review from ghvisualize (recommended or not; staged comments
+you did not post count as left out), reviewing the PR on GitHub directly
+after the draft was written, or the PR being merged or closed (each task's
+PR is checked when it appears and every 5 minutes). The draft keeps what
+happened as its outcome, which `ghvisualize-agent list` shows.
 
 In the diff window the draft appears as an "Agent review" panel with the
 recommendation and general notes, and inline: teal agent notes and orange

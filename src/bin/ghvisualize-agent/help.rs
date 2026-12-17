@@ -325,12 +325,21 @@ ghvisualize-agent list: print the draft
 Usage:
   ghvisualize-agent [-C DIR|-R REPO] list <PR> [--json]
 
-Prints the verdict and then each item as
+Prints the verdict, the outcome of the last recommendation (if the reviewer
+has acted on one), and then each item as
   <id> <note|comment> <location>[ [posted]| [left out]]
 followed by its text, indented by four spaces. The location is
 \"general\", \"<path>\", \"<path>:<line>\" or \"<path>:<start>-<line>\", with
 \" (old)\" for old-side lines. [posted] means the reviewer posted the comment;
-[left out] means the reviewer excluded it from the review.
+[left out] means the reviewer excluded it from the review (or settled the
+review without it).
+
+The outcome line, \"outcome: ACTION at TIME, recommended KIND [URL]\", says what
+the reviewer did after the last recommendation: APPROVE, COMMENT or
+REQUEST_CHANGES when they posted a review from ghvisualize (whatever was
+recommended), \"reviewed on GitHub (STATE)\" when they reviewed on GitHub
+directly, or \"merged\" / \"closed\". Settling clears the verdict; a new
+verdict or comment makes the draft a review task again.
 
 With --json, prints the draft file as JSON (or null when there is none):
   {
@@ -341,6 +350,8 @@ With --json, prints the draft file as JSON (or null when there is none):
                \"path\": ..., \"line\": ..., \"start_line\": ...,
                \"side\": \"new\" | \"old\", \"body\": ..., \"commit\": <head sha>,
                \"status\": \"pending\" | \"skipped\" | \"posted\"}, ...],
+    \"outcome\": {\"action\": ..., \"recommended\": <verdict kind>,
+                \"url\": ..., \"at\": <UTC time>},
     ...
   }
 Absent fields (no path, no line, no verdict) are left out.
