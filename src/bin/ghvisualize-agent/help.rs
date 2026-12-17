@@ -12,6 +12,7 @@ request's diff window shows the draft live), edits it and decides what to
 post.
 
 Usage:
+  ghvisualize-agent inbox [--wait] / read <ID> / reply <ID> --body TEXT
   ghvisualize-agent ask --body TEXT [--option LABEL]... [options]
   ghvisualize-agent answer <ID> [--wait]
   ghvisualize-agent repos [options]
@@ -19,6 +20,14 @@ Usage:
   ghvisualize-agent [-C DIR|-R REPO] <command> <PR> [arguments] [options]
   ghvisualize-agent help [<command> | all]
   ghvisualize-agent <command> --help
+
+Answering the user (conversations the user starts in the ghvisualize
+window):
+  inbox     List the user's messages that wait for an agent's reply;
+            --wait blocks until there is one.
+  read      Print a conversation (and show the user you have read it).
+  reply     Answer in a conversation. The user can ask further (it then
+            shows up in inbox again) or dismiss it.
 
 Asking the user (when no chat prompt is available):
   ask       Ask the user a question in the ghvisualize window: options to
@@ -93,6 +102,85 @@ Output and exit status:
 
 Run `ghvisualize-agent help <command>` for a command's details, or
 `ghvisualize-agent help all` for everything at once.
+";
+
+pub const INBOX: &str = "\
+ghvisualize-agent inbox: messages from the user that wait for a reply
+
+Usage:
+  ghvisualize-agent inbox [--from NAME] [--wait [--timeout SECONDS]]
+                          [--all] [--json]
+
+The user can ask agents things from the ghvisualize window (Agent → Ask an
+agent…). Each conversation has an id (t1, t2, ...). inbox lists the open
+conversations whose last message is the user's, oldest first:
+  <ID> [waiting for an agent] <title>
+      started <when> [for <agent name>]
+      about <repo> (clone <path>) [#PR] [files and lines]
+      --- user, <when>:
+      <the user's latest message>
+Read the whole conversation with `read <ID>`, then answer with `reply`.
+
+Options:
+  --from NAME         Your name: list conversations addressed to you and
+                      those for any agent (the user may address one agent).
+  --wait              Block until at least one conversation waits.
+  --timeout SECONDS   Stop waiting after this long.
+  --all               List every conversation, also those waiting for the
+                      user and dismissed ones.
+  --json              Print a JSON array of conversations (see `read`).
+
+Exit status: 0 when something was listed, 2 when nothing was (also when
+--timeout ran out), 1 on errors. An agent serving the user can loop:
+  while true; do
+    ghvisualize-agent inbox --from me --wait --timeout 500 && break
+  done
+
+Example:
+  ghvisualize-agent inbox --from release-bot --wait --timeout 500
+";
+
+pub const READ: &str = "\
+ghvisualize-agent read: print a conversation
+
+Usage:
+  ghvisualize-agent read <ID> [--json]
+
+Prints every message of a conversation, oldest first, in the format of
+`inbox`. Reading marks the user's messages as seen, which the user sees in
+the ghvisualize window.
+
+--json prints:
+  {\"id\", \"title\", \"to\", \"status\": \"open\"|\"dismissed\",
+   \"context\": {\"host\", \"owner\", \"name\", \"path\", \"pr\",
+               \"refs\": [{\"path\", \"start_line\", \"line\"}]},
+   \"messages\": [{\"from\": \"user\"|\"agent\", \"name\", \"body\", \"at\",
+                 \"seen_at\"}], \"created_at\"}
+  (absent parts are left out).
+
+Example:
+  ghvisualize-agent read t3
+";
+
+pub const REPLY: &str = "\
+ghvisualize-agent reply: answer in a conversation
+
+Usage:
+  ghvisualize-agent reply <ID> --body TEXT [--from NAME]
+
+Adds your message to the conversation. It becomes a task in the user's
+ghvisualize window; the user asks further (the conversation then waits for
+an agent again, see `inbox`) or dismisses it. You may reply more than once,
+for example to report progress and then the result. Dismissed
+conversations take no replies.
+
+Options:
+  --body TEXT         The reply (Markdown). \"-\" reads it from standard
+                      input; --body-file FILE reads a file.
+  --from NAME         Your name, shown to the user.
+
+Example:
+  ghvisualize-agent reply t3 --from release-bot --body-file answer.md
 ";
 
 pub const ASK: &str = "\
@@ -546,7 +634,9 @@ Where drafts are kept:
   files, so it shows changes while the agent works.
 
 Questions are kept in ~/.local/share/ghvisualize/questions/<ID>.json
-  (GHVISUALIZE_QUESTIONS_DIR overrides it).
+  (GHVISUALIZE_QUESTIONS_DIR overrides it), conversations in
+  ~/.local/share/ghvisualize/conversations/<ID>.json
+  (GHVISUALIZE_CONVERSATIONS_DIR).
 
 Cached GitHub data (for repos and prs) is kept next to the drafts, under
   <host>/<owner>/<repo>/cache/.
@@ -558,6 +648,9 @@ Requirements:
 /// The help page of a command, if it exists.
 pub fn command(name: &str) -> Option<&'static str> {
     Some(match name {
+        "inbox" => INBOX,
+        "read" => READ,
+        "reply" => REPLY,
         "ask" => ASK,
         "answer" => ANSWER,
         "questions" => QUESTIONS,
@@ -575,7 +668,10 @@ pub fn command(name: &str) -> Option<&'static str> {
     })
 }
 
-pub const COMMANDS: [&str; 13] = [
+pub const COMMANDS: [&str; 16] = [
+    "inbox",
+    "read",
+    "reply",
     "ask",
     "answer",
     "questions",

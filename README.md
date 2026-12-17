@@ -163,6 +163,27 @@ agent the answer; `questions` lists them and `withdraw` takes one back.
 Questions live in `~/.local/share/ghvisualize/questions/`
 (`GHVISUALIZE_QUESTIONS_DIR` overrides it).
 
+### Asking an agent
+
+The other way round, **Agent → Ask an agent…** sends a question or request
+to an agent: optionally addressed to one agent by name, and optionally about
+a repository, pull request and files and lines. An agent serving
+ghvisualize waits for such messages and answers them:
+
+```sh
+ghvisualize-agent inbox --from my-agent --wait --timeout 500   # exit 0: something to answer
+ghvisualize-agent read t1                                       # whole conversation; marks it seen
+ghvisualize-agent reply t1 --from my-agent --body "…"
+```
+
+Conversations waiting for an agent are listed with the tasks (greyed, with
+"seen by an agent" once read); a reply turns the conversation into a task,
+and ghvisualize asks for your attention. **Read reply** shows the whole
+conversation, where you ask further (it goes back to the agents' inbox) or
+**Dismiss** it. Conversations live in
+`~/.local/share/ghvisualize/conversations/` (`GHVISUALIZE_CONVERSATIONS_DIR`
+overrides it).
+
 In the diff window the draft appears as an "Agent review" panel with the
 recommendation and general notes, and inline: teal agent notes and orange
 staged comments below their lines. Click a staged comment's header line to

@@ -571,6 +571,19 @@ impl App {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             });
+            ui.menu_button("Agent", |ui| {
+                if ui
+                    .button("Ask an agent…")
+                    .on_hover_text(
+                        "Send a question or request to an agent serving ghvisualize \
+                         (ghvisualize-agent inbox); its reply becomes a task",
+                    )
+                    .clicked()
+                {
+                    self.tasks.conversations.start();
+                    ui.close();
+                }
+            });
             ui.menu_button("Settings", |ui| {
                 let mut changed = false;
                 ui.horizontal(|ui| {
@@ -980,7 +993,7 @@ impl eframe::App for App {
                 egui::UserAttentionType::Informational,
             ));
         }
-        if let Some(TaskAction::OpenPr(repo, n)) = self.tasks.dialog(ctx) {
+        if let Some(TaskAction::OpenPr(repo, n)) = self.tasks.dialog(ctx, &self.config.repos) {
             self.open_pr(repo, n, false, ctx);
         }
         if !self.tasks.is_empty() {

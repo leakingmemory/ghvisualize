@@ -8,6 +8,7 @@ use std::time::{Duration, Instant, SystemTime};
 use eframe::egui::{self, Color32, RichText};
 
 use crate::agent::{self, ItemKind, ItemStatus, VerdictKind};
+use crate::conversation_ui::{ConversationAction, ConversationTasks};
 use crate::model::RepoEntry;
 use crate::question_ui::{QuestionAction, QuestionTasks};
 
@@ -60,6 +61,8 @@ pub struct TaskList {
     checked: HashMap<PathBuf, Instant>,
     /// Open questions from agents.
     pub questions: QuestionTasks,
+    /// Conversations the user started with agents.
+    pub conversations: ConversationTasks,
     /// A new question arrived; the window should ask for attention.
     attention: bool,
 }
@@ -84,6 +87,8 @@ impl TaskList {
     pub fn is_empty(&self) -> bool {
         self.tasks.is_empty()
             && self.questions.open.is_empty()
+            && self.conversations.open.is_empty()
+            && self.conversations.error.is_none()
             && self.error.is_none()
             && self.questions.error.is_none()
     }
@@ -93,11 +98,15 @@ impl TaskList {
         std::mem::take(&mut self.attention)
     }
 
-    /// The answer dialog of a question, when open.
-    pub fn dialog(&mut self, ctx: &egui::Context) -> Option<TaskAction> {
-        self.questions.dialog(ctx).map(|a| match a {
+    /// The question, conversation and compose dialogs, when open.
+    pub fn dialog(&mut self, ctx: &egui::Context, monitored: &[RepoEntry]) -> Option<TaskAction> {
+        let q = self.questions.dialog(ctx).map(|a| match a {
             QuestionAction::OpenPr(r, n) => TaskAction::OpenPr(r, n),
-        })
+        });
+        let c = self.conversations.dialogs(ctx, monitored).map(|a| match a {
+            ConversationAction::OpenPr(r, n) => TaskAction::OpenPr(r, n),
+        });
+        q.or(c)
     }
 
     /// Look at the drafts again on the next frame.
@@ -170,6 +179,9 @@ impl TaskList {
         if self.questions.scan() {
             self.attention = true;
         }
+        if self.conversations.scan() {
+            self.attention = true;
+        }
     }
 
     /// The task list; returns what the user asked to do.
@@ -183,11 +195,13 @@ impl TaskList {
         ui.horizontal(|ui| {
             let arrow = if self.expanded { "▼" } else { "▶" };
             let (nq, nr) = (self.questions.open.len(), self.tasks.len());
+            let na = self.conversations.replies();
             let plural = |n: usize, one: &str, many: &str| {
                 format!("{n} {}", if n == 1 { one } else { many })
             };
             let title = RichText::new(format!(
-                "{arrow} Tasks: {}, {}",
+                "{arrow} Tasks: {}, {}, {}",
+                plural(na, "reply", "replies"),
                 plural(nq, "question", "questions"),
                 plural(nr, "review", "reviews")
             ))
@@ -221,11 +235,23 @@ impl TaskList {
         if dismiss {
             self.questions.error = None;
         }
+        let mut dismiss = false;
+        if let Some(e) = &self.conversations.error {
+            ui.horizontal(|ui| {
+                ui.colored_label(RED, e);
+                dismiss = ui.small_button("✕").clicked();
+            });
+        }
+        if dismiss {
+            self.conversations.error = None;
+        }
         let questions = &mut self.questions;
+        let conversations = &mut self.conversations;
         egui::ScrollArea::vertical()
             .id_salt("review-tasks")
             .max_height(220.0)
             .show(ui, |ui| {
+                conversations.rows(ui);
                 if let Some(QuestionAction::OpenPr(r, n)) = questions.rows(ui, monitored) {
                     action = Some(TaskAction::OpenPr(r, n));
                 }

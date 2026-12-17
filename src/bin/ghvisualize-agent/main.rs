@@ -15,6 +15,7 @@ use ghvisualize::agent::{
 use ghvisualize::model::{PullRequest, RepoEntry};
 use ghvisualize::{backend, diff};
 
+mod conversations;
 mod help;
 mod info;
 mod questions;
@@ -308,6 +309,9 @@ fn run(raw: Vec<String>) -> Result<()> {
     }
     if ["ask", "answer", "questions", "withdraw"].contains(&cmd) {
         return questions::run(cmd, rest, &args).map_err(with_hint);
+    }
+    if ["inbox", "read", "reply"].contains(&cmd) {
+        return conversations::run(cmd, rest, &args).map_err(with_hint);
     }
     let number: u64 = rest
         .first()

@@ -468,6 +468,28 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
     std::fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))
 }
 
+/// Reserve the next free id `<prefix><n>` in `dir` (after `after`) by
+/// creating its empty `<id>.json` file, so two writers never share an id.
+/// The caller then saves the content; readers skip the empty file meanwhile.
+pub fn claim_numbered_file(dir: &Path, prefix: &str, after: u64) -> Result<(String, PathBuf)> {
+    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    let mut n = after;
+    loop {
+        n += 1;
+        let id = format!("{prefix}{n}");
+        let path = dir.join(format!("{id}.json"));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(_) => return Ok((id, path)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e).with_context(|| format!("creating {}", path.display())),
+        }
+    }
+}
+
 /// The current time as `YYYY-MM-DDTHH:MM:SSZ`.
 pub fn now_utc() -> String {
     let secs = std::time::SystemTime::now()

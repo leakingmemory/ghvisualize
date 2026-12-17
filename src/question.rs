@@ -241,34 +241,16 @@ pub fn save(path: &Path, q: &mut Question) -> Result<()> {
 /// Store a new question under the next free id and return the id.
 pub fn create(mut q: Question) -> Result<String> {
     let dir = questions_dir().context("no data directory for questions")?;
-    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-    let mut n = list_in(&dir)
+    let last = list_in(&dir)
         .iter()
         .filter_map(|(_, q)| q.id[1..].parse::<u64>().ok())
         .max()
         .unwrap_or(0);
-    loop {
-        n += 1;
-        let id = format!("q{n}");
-        let path = dir.join(format!("{id}.json"));
-        q.id = id.clone();
-        q.version = FORMAT_VERSION;
-        q.created_at = now_utc();
-        // create_new: two agents asking at once never share an id.
-        let file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path);
-        match file {
-            Ok(f) => {
-                drop(f);
-                save(&path, &mut q)?;
-                return Ok(id);
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e).with_context(|| format!("creating {}", path.display())),
-        }
-    }
+    let (id, path) = crate::agent::claim_numbered_file(&dir, "q", last)?;
+    q.id = id.clone();
+    q.created_at = now_utc();
+    save(&path, &mut q)?;
+    Ok(id)
 }
 
 /// Every question, oldest first.
