@@ -49,7 +49,13 @@ removed lines highlighted. Review comment threads appear right below the
 line they were made on (unresolved ones open, resolved and outdated ones
 folded; click a thread to open or fold it, or a comment's header to open it
 on GitHub). Whole-file comments, outdated threads and lines no longer in the
-diff are listed under the file's header. GitHub's API refuses diffs that are too large (over
+diff are listed under the file's header. Right-click a thread to resolve it
+(optionally with a reason, posted as a reply first) or to reopen it;
+right-click a comment to hide it (outdated, resolved, duplicate, off-topic,
+spam or abuse), show it again, or delete it (your own, after a
+confirmation). The **Reviews** list above the diff shows every submitted
+review and can dismiss approvals and change requests, with or without a
+reason (GitHub requires a message, so an empty reason sends "Dismissed."). GitHub's API refuses diffs that are too large (over
 300 files or 20000 lines); those are computed in the local clone instead with
 `git diff base...head`, after fetching the PR head (`refs/pull/N/head`) and base
 branch from the matching remote if they are missing. That fetch writes no refs

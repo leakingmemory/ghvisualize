@@ -33,6 +33,10 @@ enum Msg {
     /// A review was posted from the diff window with this key (its URL), with
     /// the ids of the draft items it posted.
     ReviewSubmitted(String, Result<String, String>, Vec<String>),
+    /// Submitted reviews for the diff window with this key.
+    Reviews(String, Result<Vec<crate::model::Review>, String>),
+    /// A thread, comment or review action finished in that diff window.
+    ThreadOpDone(String, Result<String, String>),
 }
 
 const ADD_SHORTCUT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::O);
@@ -183,6 +187,20 @@ impl App {
                         }
                     }
                 }
+                Msg::Reviews(key, result) => {
+                    if let Some(w) = self.diff_windows.iter_mut().find(|w| w.key() == key) {
+                        w.set_reviews(result);
+                    }
+                }
+                Msg::ThreadOpDone(key, result) => {
+                    let ok = result.is_ok();
+                    if let Some(idx) = self.diff_windows.iter().position(|w| w.key() == key) {
+                        self.diff_windows[idx].thread_op_done(result);
+                        if ok {
+                            self.fetch_threads(idx, ctx);
+                        }
+                    }
+                }
                 Msg::PullRequestDiff(key, result) => {
                     if let Some(w) = self.diff_windows.iter_mut().find(|w| w.key() == key) {
                         w.set_result(result);
@@ -308,6 +326,18 @@ impl App {
             match self.diff_windows[idx].show(ctx) {
                 DiffAction::None => {}
                 DiffAction::Refresh => self.fetch_diff(idx, ctx),
+                DiffAction::ThreadOp(op) => {
+                    let w = &self.diff_windows[idx];
+                    let (repo, key) = (w.repo.clone(), w.key());
+                    let tx = self.tx.clone();
+                    let ctx = ctx.clone();
+                    std::thread::spawn(move || {
+                        let result =
+                            backend::run_thread_op(&repo, &op).map_err(|e| format!("{e:#}"));
+                        let _ = tx.send(Msg::ThreadOpDone(key, result));
+                        ctx.request_repaint();
+                    });
+                }
                 DiffAction::Submit(review, ids) => {
                     let w = &self.diff_windows[idx];
                     let (repo, key) = (w.repo.clone(), w.key());
@@ -374,12 +404,15 @@ impl App {
             // Comments come after the diff, so the diff shows up first.
             let threads =
                 backend::fetch_review_threads(&repo, pr.number).map_err(|e| format!("{e:#}"));
-            let _ = tx.send(Msg::ReviewThreads(key, threads));
+            let _ = tx.send(Msg::ReviewThreads(key.clone(), threads));
+            ctx.request_repaint();
+            let reviews = backend::fetch_reviews(&repo, pr.number).map_err(|e| format!("{e:#}"));
+            let _ = tx.send(Msg::Reviews(key, reviews));
             ctx.request_repaint();
         });
     }
 
-    /// Reload only the review threads of a diff window.
+    /// Reload the review threads and reviews of a diff window.
     fn fetch_threads(&mut self, idx: usize, ctx: &egui::Context) {
         let w = &self.diff_windows[idx];
         let (repo, number, key) = (w.repo.clone(), w.pr.number, w.key());
@@ -388,7 +421,10 @@ impl App {
         std::thread::spawn(move || {
             let threads =
                 backend::fetch_review_threads(&repo, number).map_err(|e| format!("{e:#}"));
-            let _ = tx.send(Msg::ReviewThreads(key, threads));
+            let _ = tx.send(Msg::ReviewThreads(key.clone(), threads));
+            ctx.request_repaint();
+            let reviews = backend::fetch_reviews(&repo, number).map_err(|e| format!("{e:#}"));
+            let _ = tx.send(Msg::Reviews(key, reviews));
             ctx.request_repaint();
         });
     }

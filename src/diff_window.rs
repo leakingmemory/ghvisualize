@@ -8,9 +8,11 @@ use std::time::{Duration, Instant, SystemTime};
 use eframe::egui::{self, Color32, FontId, RichText, Sense, TextStyle, text::LayoutJob};
 
 use crate::agent::{self, ItemKind, ItemStatus, ReviewDraft, VerdictKind};
-use crate::backend::{ReviewSubmission, SubmitComment};
+use crate::backend::{ReviewSubmission, SubmitComment, ThreadOp};
 use crate::diff::{Diff, FileDiff, FileStatus, LineKind};
-use crate::model::{AgentRef, AuthorKind, PullRequest, RepoEntry, ReviewComment, ReviewThread};
+use crate::model::{
+    AgentRef, AuthorKind, PullRequest, RepoEntry, Review, ReviewComment, ReviewThread,
+};
 use crate::review::{self, Placement};
 use crate::stack::StackContext;
 
@@ -52,7 +54,42 @@ enum Click {
     OpenUrl(String),
     /// Include a staged comment in the review, or leave it out.
     ToggleInclude(String),
+    /// Do something on GitHub right away.
+    Op(ThreadOp),
+    /// Ask for a reason or a confirmation first.
+    Form(FormKind),
 }
+
+/// What a small dialog asks for before acting on GitHub.
+#[derive(Clone)]
+enum FormKind {
+    /// Resolve a thread with a reason posted as a reply.
+    ResolveWithReason { thread_id: String, place: String },
+    /// Dismiss a review; GitHub needs a message, so an empty one gets a default.
+    DismissReview { review_id: String, who: String },
+    DeleteComment {
+        comment_id: String,
+        author: String,
+        preview: String,
+    },
+}
+
+struct ActionForm {
+    kind: FormKind,
+    text: String,
+    busy: bool,
+    error: Option<String>,
+}
+
+/// GitHub's reasons for hiding a comment, with their labels.
+const HIDE_REASONS: [(&str, &str); 6] = [
+    ("OUTDATED", "Outdated"),
+    ("RESOLVED", "Resolved"),
+    ("DUPLICATE", "Duplicate"),
+    ("OFF_TOPIC", "Off-topic"),
+    ("SPAM", "Spam"),
+    ("ABUSE", "Abuse"),
+];
 
 /// What a thread in the combined list is.
 #[derive(Clone, PartialEq, Eq)]
@@ -122,6 +159,16 @@ pub struct DiffWindow {
     submit: Option<SubmitForm>,
     /// Result of the last submitted review: its URL, or the error.
     submit_message: Option<Result<String, String>>,
+    /// The pull request's submitted reviews; None while loading.
+    reviews: Option<Result<Vec<Review>, String>>,
+    /// Open reason / confirmation dialog.
+    form: Option<ActionForm>,
+    /// A GitHub action chosen this frame, for `show` to return.
+    pending_op: Option<ThreadOp>,
+    /// A GitHub action is running.
+    op_busy: bool,
+    /// Result of the last GitHub action.
+    op_message: Option<Result<String, String>>,
 }
 
 pub enum DiffAction {
@@ -129,6 +176,8 @@ pub enum DiffAction {
     Refresh,
     /// Post this review; the ids are the draft items it posts.
     Submit(ReviewSubmission, Vec<String>),
+    /// Resolve, delete, hide or dismiss something on GitHub.
+    ThreadOp(ThreadOp),
 }
 
 impl DiffWindow {
@@ -163,6 +212,11 @@ impl DiffWindow {
             draft_checked: None,
             submit: None,
             submit_message: None,
+            reviews: None,
+            form: None,
+            pending_op: None,
+            op_busy: false,
+            op_message: None,
         };
         w.reload_draft_if_changed();
         w
@@ -176,6 +230,25 @@ impl DiffWindow {
         }
         self.threads = Some(result);
         self.rebuild_rows();
+    }
+
+    pub fn set_reviews(&mut self, result: Result<Vec<Review>, String>) {
+        self.reviews = Some(result);
+    }
+
+    /// A GitHub action finished; the caller reloads threads and reviews.
+    pub fn thread_op_done(&mut self, result: Result<String, String>) {
+        self.op_busy = false;
+        match (&mut self.form, result) {
+            (Some(f), Err(e)) => {
+                f.busy = false;
+                f.error = Some(e);
+            }
+            (_, result) => {
+                self.form = None;
+                self.op_message = Some(result);
+            }
+        }
     }
 
     pub fn key(&self) -> String {
@@ -296,7 +369,14 @@ impl DiffWindow {
             .map(|t| {
                 t.comments
                     .iter()
-                    .map(|c| review::wrap(&c.body, COMMENT_WIDTH))
+                    .map(|c| match (&c.is_minimized, &c.minimized_reason) {
+                        // GitHub folds hidden comments; so does the diff.
+                        (true, r) => vec![format!(
+                            "(hidden{}; right-click the line above to show it)",
+                            r.as_deref().map(|r| format!(" as {r}")).unwrap_or_default()
+                        )],
+                        _ => review::wrap(&c.body, COMMENT_WIDTH),
+                    })
                     .collect()
             })
             .collect();
@@ -432,6 +512,8 @@ impl DiffWindow {
                 ui.weak(note);
             }
             self.review_panel(ui);
+            self.reviews_section(ui);
+            self.op_status(ui);
             ui.separator();
             match &self.diff {
                 None => {
@@ -457,7 +539,214 @@ impl DiffWindow {
         if let Some(a) = self.submit_dialog(ctx) {
             action = a;
         }
+        if let Some(op) = self.action_dialog(ctx) {
+            self.pending_op = Some(op);
+        }
+        if let Some(op) = self.pending_op.take() {
+            if !self.op_busy {
+                self.op_busy = true;
+                self.op_message = None;
+                action = DiffAction::ThreadOp(op);
+            }
+        }
         action
+    }
+
+    /// The submitted reviews, with Dismiss for approvals and change requests.
+    fn reviews_section(&mut self, ui: &mut egui::Ui) {
+        let Some(Ok(reviews)) = &self.reviews else {
+            if let Some(Err(e)) = &self.reviews {
+                ui.colored_label(RED, "reviews unavailable")
+                    .on_hover_text(e.as_str());
+            }
+            return;
+        };
+        if reviews.is_empty() {
+            return;
+        }
+        let blocking = reviews
+            .iter()
+            .filter(|r| r.state == "APPROVED" || r.state == "CHANGES_REQUESTED")
+            .count();
+        let mut form = None;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        egui::CollapsingHeader::new(format!(
+            "Reviews ({}, {blocking} approving or requesting changes)",
+            reviews.len()
+        ))
+        .id_salt(("reviews", self.key()))
+        .show(ui, |ui| {
+            egui::ScrollArea::vertical()
+                .id_salt("reviews-list")
+                .max_height(160.0)
+                .show(ui, |ui| {
+                    for r in reviews {
+                        ui.horizontal(|ui| {
+                            let (label, color) = match r.state.as_str() {
+                                "APPROVED" => ("approved", GREEN),
+                                "CHANGES_REQUESTED" => ("changes requested", ORANGE),
+                                "DISMISSED" => ("dismissed", ui.visuals().weak_text_color()),
+                                _ => ("commented", ui.visuals().text_color()),
+                            };
+                            ui.label(RichText::new(&r.author).strong());
+                            ui.colored_label(color, label);
+                            ui.weak(crate::pr_dialog::since(&r.submitted_at, now));
+                            if matches!(r.state.as_str(), "APPROVED" | "CHANGES_REQUESTED")
+                                && ui
+                                    .small_button("Dismiss…")
+                                    .on_hover_text(
+                                        "Dismiss this review, with or without a reason. \
+                                         It no longer counts for merging.",
+                                    )
+                                    .clicked()
+                            {
+                                form = Some(FormKind::DismissReview {
+                                    review_id: r.id.clone(),
+                                    who: r.author.clone(),
+                                });
+                            }
+                            if !r.url.is_empty() {
+                                ui.hyperlink_to("open", &r.url);
+                            }
+                            let first = r.body.lines().find(|l| !l.trim().is_empty());
+                            if let Some(first) = first {
+                                ui.add(egui::Label::new(first).truncate())
+                                    .on_hover_text(&r.body);
+                            }
+                        });
+                    }
+                });
+        });
+        if let Some(kind) = form {
+            self.open_form(kind);
+        }
+    }
+
+    fn op_status(&mut self, ui: &mut egui::Ui) {
+        if self.op_busy && self.form.is_none() {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Working on GitHub…");
+            });
+        }
+        let mut dismiss = false;
+        if let Some(msg) = &self.op_message {
+            ui.horizontal(|ui| {
+                match msg {
+                    Ok(m) => ui.colored_label(GREEN, m),
+                    Err(e) => ui.colored_label(RED, e),
+                };
+                dismiss = ui.small_button("✕").clicked();
+            });
+        }
+        if dismiss {
+            self.op_message = None;
+        }
+    }
+
+    fn open_form(&mut self, kind: FormKind) {
+        self.form = Some(ActionForm {
+            kind,
+            text: String::new(),
+            busy: false,
+            error: None,
+        });
+    }
+
+    /// The reason / confirmation dialog. Returns the action to run.
+    fn action_dialog(&mut self, ctx: &egui::Context) -> Option<ThreadOp> {
+        let id = egui::Id::unique(("thread-action", self.key()));
+        let form = self.form.as_mut()?;
+        let mut close = false;
+        let mut confirm = false;
+        let response = egui::Modal::new(id).show(ctx, |ui| {
+            ui.set_width(520.0);
+            let (heading, button) = match &form.kind {
+                FormKind::ResolveWithReason { place, .. } => {
+                    ui.heading("Resolve conversation");
+                    ui.weak(place.as_str());
+                    ui.label(
+                        "The reason is posted as a reply in the conversation, which is then \
+                         resolved. Leave it empty to resolve without a reply.",
+                    );
+                    (true, "Resolve")
+                }
+                FormKind::DismissReview { who, .. } => {
+                    ui.heading(format!("Dismiss {who}'s review"));
+                    ui.label(format!(
+                        "The review stops counting for merging. GitHub shows the reason to \
+                         everyone; without one it says \"{}\"",
+                        crate::backend::DEFAULT_DISMISS_MESSAGE
+                    ));
+                    (true, "Dismiss review")
+                }
+                FormKind::DeleteComment {
+                    author, preview, ..
+                } => {
+                    ui.heading("Delete comment");
+                    ui.label(format!(
+                        "Delete this comment by {author}? This cannot be undone."
+                    ));
+                    ui.weak(preview.as_str());
+                    (false, "Delete")
+                }
+            };
+            if heading {
+                ui.add(
+                    egui::TextEdit::multiline(&mut form.text)
+                        .hint_text("Reason (optional)")
+                        .desired_rows(3)
+                        .desired_width(f32::INFINITY),
+                );
+            }
+            if let Some(e) = &form.error {
+                ui.colored_label(RED, e);
+            }
+            ui.separator();
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(!form.busy, egui::Button::new(button))
+                    .clicked()
+                {
+                    confirm = true;
+                }
+                if ui
+                    .add_enabled(!form.busy, egui::Button::new("Cancel"))
+                    .clicked()
+                {
+                    close = true;
+                }
+                if form.busy {
+                    ui.spinner();
+                }
+            });
+        });
+        if (close || response.should_close()) && !form.busy {
+            self.form = None;
+            return None;
+        }
+        if !confirm || self.op_busy {
+            return None;
+        }
+        form.busy = true;
+        form.error = None;
+        let text = form.text.trim().to_string();
+        Some(match &form.kind {
+            FormKind::ResolveWithReason { thread_id, .. } => ThreadOp::Resolve {
+                thread_id: thread_id.clone(),
+                reason: Some(text).filter(|t| !t.is_empty()),
+            },
+            FormKind::DismissReview { review_id, .. } => ThreadOp::DismissReview {
+                review_id: review_id.clone(),
+                message: text,
+            },
+            FormKind::DeleteComment { comment_id, .. } => ThreadOp::DeleteComment {
+                comment_id: comment_id.clone(),
+            },
+        })
     }
 
     fn toolbar(&mut self, ui: &mut egui::Ui, action: &mut DiffAction) {
@@ -919,6 +1208,8 @@ impl DiffWindow {
             Some(Click::ToggleFile(fi)) => self.toggle(fi),
             Some(Click::ToggleThread(ti)) => self.toggle_thread(ti),
             Some(Click::OpenUrl(url)) => ui.ctx().open_url(egui::OpenUrl::new_tab(url)),
+            Some(Click::Op(op)) => self.pending_op = Some(op),
+            Some(Click::Form(kind)) => self.open_form(kind),
             Some(Click::ToggleInclude(id)) => {
                 let status = self
                     .draft
@@ -1015,13 +1306,14 @@ fn item_thread(item: &agent::DraftItem, head: &str) -> ReviewThread {
             author: who.to_string(),
             body: item.body.clone(),
             created_at: item.created_at.clone(),
-            url: String::new(),
+            ..ReviewComment::default()
         }],
         agent: Some(AgentRef {
             id: item.id.clone(),
             kind: item.kind,
             status: item.status,
         }),
+        ..ReviewThread::default()
     }
 }
 
@@ -1206,6 +1498,9 @@ fn paint_row(ui: &mut egui::Ui, pc: &PaintCtx, row: Row) -> Option<Click> {
                 &format!("  {}", crate::pr_dialog::since(&c.created_at, now)),
                 weak,
             );
+            if c.is_minimized {
+                add(&mut job, "  hidden", ORANGE);
+            }
             if let Some(a) = &t.agent {
                 let hint = match (a.kind, a.status) {
                     (ItemKind::Comment, ItemStatus::Pending) => "  (click to leave it out)",
@@ -1286,14 +1581,27 @@ fn paint_row(ui: &mut egui::Ui, pc: &PaintCtx, row: Row) -> Option<Click> {
         return None;
     }
     let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
-    let response = match row {
-        Row::Comment(..) if toggles_include => {
-            response.on_hover_text("Include this comment in the review, or leave it out")
-        }
-        Row::Comment(..) => response.on_hover_text("Open this comment on GitHub"),
-        Row::Thread(_) => response.on_hover_text("Show or hide this thread"),
-        _ => response,
+    let github = match row {
+        Row::Thread(ti) | Row::Comment(ti, _) => pc.threads[ti].agent.is_none(),
+        _ => false,
     };
+    let response =
+        match row {
+            Row::Comment(..) if toggles_include => {
+                response.on_hover_text("Include this comment in the review, or leave it out")
+            }
+            Row::Comment(..) => response
+                .on_hover_text("Open this comment on GitHub · right-click to delete or hide it"),
+            Row::Thread(_) if github => response
+                .on_hover_text("Show or hide this thread · right-click to resolve or reopen it"),
+            Row::Thread(_) => response.on_hover_text("Show or hide this thread"),
+            _ => response,
+        };
+    if github {
+        if let Some(c) = context_menu(&response, pc, row) {
+            return Some(c);
+        }
+    }
     if !response.clicked() {
         return None;
     }
@@ -1306,6 +1614,117 @@ fn paint_row(ui: &mut egui::Ui, pc: &PaintCtx, row: Row) -> Option<Click> {
         },
         _ => None,
     }
+}
+
+/// The right-click menu of a GitHub thread or comment row.
+fn context_menu(response: &egui::Response, pc: &PaintCtx, row: Row) -> Option<Click> {
+    let mut click = None;
+    response.context_menu(|ui| {
+        let mut pick = |ui: &mut egui::Ui, c: Click| {
+            click = Some(c);
+            ui.close();
+        };
+        match row {
+            Row::Thread(ti) => {
+                let t = &pc.threads[ti];
+                let id = t.id.clone();
+                if !t.is_resolved {
+                    let resolve = ui
+                        .add_enabled(t.can_resolve, egui::Button::new("Resolve conversation"))
+                        .on_disabled_hover_text("You cannot resolve this conversation");
+                    if resolve.clicked() {
+                        pick(
+                            ui,
+                            Click::Op(ThreadOp::Resolve {
+                                thread_id: id.clone(),
+                                reason: None,
+                            }),
+                        );
+                    }
+                    let with = ui
+                        .add_enabled(
+                            t.can_resolve && t.can_reply,
+                            egui::Button::new("Resolve with a reason…"),
+                        )
+                        .on_disabled_hover_text("You cannot resolve or reply here");
+                    if with.clicked() {
+                        let place = format!(
+                            "{}{}",
+                            t.path,
+                            t.line.map(|l| format!(":{l}")).unwrap_or_default()
+                        );
+                        pick(
+                            ui,
+                            Click::Form(FormKind::ResolveWithReason {
+                                thread_id: id,
+                                place,
+                            }),
+                        );
+                    }
+                } else {
+                    let reopen = ui
+                        .add_enabled(t.can_unresolve, egui::Button::new("Reopen conversation"))
+                        .on_disabled_hover_text("You cannot reopen this conversation");
+                    if reopen.clicked() {
+                        pick(ui, Click::Op(ThreadOp::Unresolve { thread_id: id }));
+                    }
+                }
+            }
+            Row::Comment(ti, ci) => {
+                let c = &pc.threads[ti].comments[ci];
+                if ui.button("Open on GitHub").clicked() {
+                    pick(ui, Click::OpenUrl(c.url.clone()));
+                }
+                ui.separator();
+                if c.is_minimized {
+                    let show = ui
+                        .add_enabled(c.can_minimize, egui::Button::new("Show hidden comment"))
+                        .on_disabled_hover_text("You cannot change this comment");
+                    if show.clicked() {
+                        pick(
+                            ui,
+                            Click::Op(ThreadOp::Unhide {
+                                comment_id: c.id.clone(),
+                            }),
+                        );
+                    }
+                } else if c.can_minimize {
+                    ui.menu_button("Hide as", |ui| {
+                        for (classifier, label) in HIDE_REASONS {
+                            if ui.button(label).clicked() {
+                                pick(
+                                    ui,
+                                    Click::Op(ThreadOp::Hide {
+                                        comment_id: c.id.clone(),
+                                        classifier,
+                                    }),
+                                );
+                            }
+                        }
+                    });
+                } else {
+                    ui.add_enabled(false, egui::Button::new("Hide as"))
+                        .on_disabled_hover_text("You cannot hide this comment");
+                }
+                let delete = ui
+                    .add_enabled(c.can_delete, egui::Button::new("Delete comment…"))
+                    .on_disabled_hover_text("You can only delete your own comments");
+                if delete.clicked() {
+                    let preview: String = c.body.chars().take(200).collect();
+                    pick(
+                        ui,
+                        Click::Form(FormKind::DeleteComment {
+                            comment_id: c.id.clone(),
+                            author: c.author.clone(),
+                            preview,
+                        }),
+                    );
+                }
+            }
+            _ => {}
+        }
+    });
+    click
 }
 
 #[cfg(test)]

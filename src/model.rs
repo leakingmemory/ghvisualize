@@ -183,6 +183,11 @@ pub struct PullRequestList {
 /// A review comment thread attached to a pull request's diff.
 #[derive(Debug, Clone, Default)]
 pub struct ReviewThread {
+    /// GraphQL node id (for resolving and replying).
+    pub id: String,
+    pub can_resolve: bool,
+    pub can_unresolve: bool,
+    pub can_reply: bool,
     pub path: String,
     /// Line in the new file (right side) or old file (left side) of the
     /// current diff; None for outdated threads and file-level comments.
@@ -211,9 +216,29 @@ pub struct AgentRef {
 
 #[derive(Debug, Clone, Default)]
 pub struct ReviewComment {
+    /// GraphQL node id (for deleting and hiding).
+    pub id: String,
     pub author: String,
     pub body: String,
     pub created_at: String,
+    pub url: String,
+    pub can_delete: bool,
+    pub can_minimize: bool,
+    pub is_minimized: bool,
+    /// Why it was hidden (lower case, e.g. "outdated"), when it is.
+    pub minimized_reason: Option<String>,
+}
+
+/// A submitted review of a pull request.
+#[derive(Debug, Clone, Default)]
+pub struct Review {
+    /// GraphQL node id (for dismissing).
+    pub id: String,
+    /// APPROVED, CHANGES_REQUESTED, COMMENTED or DISMISSED.
+    pub state: String,
+    pub author: String,
+    pub body: String,
+    pub submitted_at: String,
     pub url: String,
 }
 

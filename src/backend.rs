@@ -249,9 +249,13 @@ query($owner: String!, $name: String!, $number: Int!, $cursor: String) {
       reviewThreads(first: 50, after: $cursor) {
         pageInfo { hasNextPage endCursor }
         nodes {
+          id viewerCanResolve viewerCanUnresolve viewerCanReply
           path line startLine diffSide subjectType isResolved isOutdated
           comments(first: 100) {
-            nodes { author { login } body createdAt url }
+            nodes {
+              id author { login } body createdAt url
+              viewerCanDelete viewerCanMinimize isMinimized minimizedReason
+            }
           }
         }
       }
@@ -518,6 +522,10 @@ fn parse_review_threads(nodes: &Value) -> Vec<ReviewThread> {
         .into_iter()
         .flatten()
         .map(|t| ReviewThread {
+            id: s(&t["id"]),
+            can_resolve: t["viewerCanResolve"].as_bool().unwrap_or(false),
+            can_unresolve: t["viewerCanUnresolve"].as_bool().unwrap_or(false),
+            can_reply: t["viewerCanReply"].as_bool().unwrap_or(false),
             path: s(&t["path"]),
             line: line(&t["line"]),
             start_line: line(&t["startLine"]),
@@ -530,15 +538,199 @@ fn parse_review_threads(nodes: &Value) -> Vec<ReviewThread> {
                 .into_iter()
                 .flatten()
                 .map(|c| ReviewComment {
+                    id: s(&c["id"]),
                     author: c["author"]["login"].as_str().unwrap_or("ghost").to_string(),
                     body: s(&c["body"]),
                     created_at: s(&c["createdAt"]),
                     url: s(&c["url"]),
+                    can_delete: c["viewerCanDelete"].as_bool().unwrap_or(false),
+                    can_minimize: c["viewerCanMinimize"].as_bool().unwrap_or(false),
+                    is_minimized: c["isMinimized"].as_bool().unwrap_or(false),
+                    minimized_reason: c["minimizedReason"]
+                        .as_str()
+                        .map(|r| r.to_lowercase().replace('_', " ")),
                 })
                 .collect(),
             agent: None,
         })
         .collect()
+}
+
+const REVIEWS_QUERY: &str = r#"
+query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      reviews(last: 100) {
+        nodes { id state author { login } body submittedAt url }
+      }
+    }
+  }
+}"#;
+
+/// The submitted reviews of a pull request (the last 100), oldest first.
+pub fn fetch_reviews(repo: &RepoEntry, number: u64) -> Result<Vec<Review>> {
+    let q = format!("query={REVIEWS_QUERY}");
+    let (o, n) = (
+        format!("owner={}", repo.owner),
+        format!("name={}", repo.name),
+    );
+    let num = format!("number={number}");
+    let args = [
+        "api",
+        "graphql",
+        "--hostname",
+        &repo.host,
+        "-f",
+        &q,
+        "-f",
+        &o,
+        "-f",
+        &n,
+        "-F",
+        &num,
+    ];
+    let v = gh_json(&repo.host, &args)?;
+    if let Some(errs) = v["errors"].as_array().filter(|e| !e.is_empty()) {
+        bail!("{}", errs[0]["message"].as_str().unwrap_or("GraphQL error"));
+    }
+    Ok(parse_reviews(
+        &v["data"]["repository"]["pullRequest"]["reviews"]["nodes"],
+    ))
+}
+
+fn parse_reviews(nodes: &Value) -> Vec<Review> {
+    let s = |v: &Value| v.as_str().unwrap_or_default().to_string();
+    nodes
+        .as_array()
+        .into_iter()
+        .flatten()
+        // Pending reviews have no submission time and are only the viewer's.
+        .filter(|r| r["state"].as_str() != Some("PENDING"))
+        .map(|r| Review {
+            id: s(&r["id"]),
+            state: s(&r["state"]),
+            author: r["author"]["login"].as_str().unwrap_or("ghost").to_string(),
+            body: s(&r["body"]),
+            submitted_at: s(&r["submittedAt"]),
+            url: s(&r["url"]),
+        })
+        .collect()
+}
+
+/// Something to do about a review thread, comment or review on GitHub.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ThreadOp {
+    /// Resolve a thread, first replying with the reason when there is one.
+    Resolve {
+        thread_id: String,
+        reason: Option<String>,
+    },
+    Unresolve {
+        thread_id: String,
+    },
+    /// Delete a comment (the viewer's own, or as a maintainer).
+    DeleteComment {
+        comment_id: String,
+    },
+    /// Hide a comment; the classifier is SPAM, ABUSE, OFF_TOPIC, OUTDATED,
+    /// DUPLICATE or RESOLVED.
+    Hide {
+        comment_id: String,
+        classifier: &'static str,
+    },
+    Unhide {
+        comment_id: String,
+    },
+    /// Dismiss an approving or changes-requested review.
+    DismissReview {
+        review_id: String,
+        message: String,
+    },
+}
+
+/// The message GitHub requires when a review is dismissed without a reason.
+pub const DEFAULT_DISMISS_MESSAGE: &str = "Dismissed.";
+
+/// Carry out a [`ThreadOp`]. Returns a short description of what was done.
+pub fn run_thread_op(repo: &RepoEntry, op: &ThreadOp) -> Result<String> {
+    let host = repo.host.as_str();
+    match op {
+        ThreadOp::Resolve { thread_id, reason } => {
+            if let Some(reason) = reason.as_deref().map(str::trim).filter(|r| !r.is_empty()) {
+                graphql_vars(
+                    host,
+                    "mutation($id: ID!, $body: String!) {
+                       addPullRequestReviewThreadReply(input: {pullRequestReviewThreadId: $id, body: $body}) {
+                         comment { id } } }",
+                    &[("id", thread_id), ("body", reason)],
+                )
+                .context("replying with the reason")?;
+            }
+            graphql_vars(
+                host,
+                "mutation($id: ID!) { resolveReviewThread(input: {threadId: $id}) { thread { isResolved } } }",
+                &[("id", thread_id)],
+            )?;
+            Ok(if reason.as_deref().is_some_and(|r| !r.trim().is_empty()) {
+                "Replied and resolved the conversation.".into()
+            } else {
+                "Resolved the conversation.".into()
+            })
+        }
+        ThreadOp::Unresolve { thread_id } => {
+            graphql_vars(
+                host,
+                "mutation($id: ID!) { unresolveReviewThread(input: {threadId: $id}) { thread { isResolved } } }",
+                &[("id", thread_id)],
+            )?;
+            Ok("Reopened the conversation.".into())
+        }
+        ThreadOp::DeleteComment { comment_id } => {
+            graphql_vars(
+                host,
+                "mutation($id: ID!) { deletePullRequestReviewComment(input: {id: $id}) { clientMutationId } }",
+                &[("id", comment_id)],
+            )?;
+            Ok("Deleted the comment.".into())
+        }
+        ThreadOp::Hide {
+            comment_id,
+            classifier,
+        } => {
+            graphql_vars(
+                host,
+                "mutation($id: ID!, $c: ReportedContentClassifiers!) {
+                   minimizeComment(input: {subjectId: $id, classifier: $c}) { minimizedComment { isMinimized } } }",
+                &[("id", comment_id), ("c", classifier)],
+            )?;
+            Ok(format!(
+                "Hid the comment as {}.",
+                classifier.to_lowercase().replace('_', " ")
+            ))
+        }
+        ThreadOp::Unhide { comment_id } => {
+            graphql_vars(
+                host,
+                "mutation($id: ID!) { unminimizeComment(input: {subjectId: $id}) { unminimizedComment { isMinimized } } }",
+                &[("id", comment_id)],
+            )?;
+            Ok("Showed the comment again.".into())
+        }
+        ThreadOp::DismissReview { review_id, message } => {
+            let message = match message.trim() {
+                "" => DEFAULT_DISMISS_MESSAGE,
+                m => m,
+            };
+            graphql_vars(
+                host,
+                "mutation($id: ID!, $m: String!) {
+                   dismissPullRequestReview(input: {pullRequestReviewId: $id, message: $m}) {
+                     pullRequestReview { state } } }",
+                &[("id", review_id), ("m", message)],
+            )?;
+            Ok("Dismissed the review.".into())
+        }
+    }
 }
 
 /// The diff of a pull request, from GitHub or, when GitHub refuses it as too
@@ -1228,6 +1420,35 @@ mod tests {
     }
 
     #[test]
+    fn parses_thread_permissions_and_reviews() {
+        let nodes: Value = serde_json::from_str(
+            r#"[{"id": "T1", "viewerCanResolve": true, "viewerCanUnresolve": false,
+                 "viewerCanReply": true, "path": "a.rs", "line": 3, "isResolved": false,
+                 "comments": {"nodes": [{"id": "C1", "author": {"login": "me"}, "body": "x",
+                   "viewerCanDelete": true, "viewerCanMinimize": true,
+                   "isMinimized": true, "minimizedReason": "OFF_TOPIC"}]}}]"#,
+        )
+        .unwrap();
+        let t = &parse_review_threads(&nodes)[0];
+        assert_eq!(t.id, "T1");
+        assert!(t.can_resolve && t.can_reply && !t.can_unresolve);
+        let c = &t.comments[0];
+        assert_eq!(c.id, "C1");
+        assert!(c.can_delete && c.can_minimize && c.is_minimized);
+        assert_eq!(c.minimized_reason.as_deref(), Some("off topic"));
+
+        let reviews: Value = serde_json::from_str(
+            r#"[{"id": "R1", "state": "APPROVED", "author": {"login": "al"}, "body": "ok",
+                 "submittedAt": "2026-12-01T10:00:00Z", "url": "u"},
+                {"id": "R2", "state": "PENDING", "author": {"login": "me"}, "body": ""}]"#,
+        )
+        .unwrap();
+        let r = parse_reviews(&reviews);
+        assert_eq!(r.len(), 1);
+        assert_eq!((r[0].id.as_str(), r[0].state.as_str()), ("R1", "APPROVED"));
+    }
+
+    #[test]
     fn builds_review_payloads() {
         let r = ReviewSubmission {
             number: 3,
@@ -1531,6 +1752,68 @@ mod live {
                 count(AuthorKind::Bot)
             )
         );
+    }
+
+    /// Reads threads and reviews, and sends every thread action a made-up id:
+    /// GitHub checks the mutation and then fails to find the node, so nothing
+    /// changes. REPO_DIR=<clone> PR=<number>.
+    #[test]
+    #[ignore]
+    fn live_thread_ops_are_valid() {
+        let dir = std::env::var("REPO_DIR").unwrap();
+        let number: u64 = std::env::var("PR").unwrap().parse().unwrap();
+        let r = super::resolve_clone(std::path::Path::new(&dir)).unwrap();
+        for t in super::fetch_review_threads(&r, number).unwrap() {
+            println!(
+                "thread {} resolved={} can_resolve={} can_unresolve={} can_reply={}",
+                t.id, t.is_resolved, t.can_resolve, t.can_unresolve, t.can_reply
+            );
+            for c in &t.comments {
+                println!(
+                    "  comment {} by {} can_delete={} can_minimize={} hidden={} {:?}",
+                    c.id,
+                    c.author,
+                    c.can_delete,
+                    c.can_minimize,
+                    c.is_minimized,
+                    c.minimized_reason
+                );
+            }
+        }
+        for rv in super::fetch_reviews(&r, number).unwrap() {
+            println!("review {} {} by {}", rv.id, rv.state, rv.author);
+        }
+        use super::ThreadOp::*;
+        let fake = || "PRRT_kwDONotARealNodeId0000".to_string();
+        let ops = [
+            Resolve {
+                thread_id: fake(),
+                reason: None,
+            },
+            Resolve {
+                thread_id: fake(),
+                reason: Some("why".into()),
+            },
+            Unresolve { thread_id: fake() },
+            DeleteComment { comment_id: fake() },
+            Hide {
+                comment_id: fake(),
+                classifier: "OUTDATED",
+            },
+            Unhide { comment_id: fake() },
+            DismissReview {
+                review_id: fake(),
+                message: String::new(),
+            },
+        ];
+        for op in ops {
+            let e = format!("{:#}", super::run_thread_op(&r, &op).unwrap_err());
+            println!("{op:?}\n  -> {e}");
+            assert!(
+                e.contains("Could not resolve to a node") || e.contains("NOT_FOUND"),
+                "unexpected error (schema problem?): {e}"
+            );
+        }
     }
 
     #[test]
