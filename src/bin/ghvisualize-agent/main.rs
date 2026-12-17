@@ -314,7 +314,11 @@ fn run(raw: Vec<String>) -> Result<()> {
     if ["ask", "answer", "questions", "withdraw"].contains(&cmd) {
         return questions::run(cmd, rest, &args).map_err(with_hint);
     }
-    if ["inbox", "read", "take", "release", "reply", "done"].contains(&cmd) {
+    if [
+        "inbox", "read", "take", "release", "reply", "done", "agents",
+    ]
+    .contains(&cmd)
+    {
         return conversations::run(cmd, rest, &args).map_err(with_hint);
     }
     let number: u64 = rest

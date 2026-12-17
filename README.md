@@ -199,7 +199,11 @@ task for you, and ghvisualize asks for your attention. **Read reply** /
 **Read report** shows the whole conversation, where you ask further or add
 instructions (it goes back to the same agent) or **Dismiss** it. Changes to
 conversation and question files, by the app or by agents, are made under a
-per-file lock, so simultaneous updates are never lost. Conversations live in
+per-file lock, so simultaneous updates are never lost. Agents that poll with a name (`inbox --from NAME`) count as active for 20
+minutes; the menu bar shows "N active agents", and clicking it lists each
+agent with its last poll, whether it is waiting in the inbox right now, its
+last action and the conversations it has taken (`ghvisualize-agent agents`
+prints the same). Conversations live in
 `~/.local/share/ghvisualize/conversations/` (`GHVISUALIZE_CONVERSATIONS_DIR`
 overrides it).
 

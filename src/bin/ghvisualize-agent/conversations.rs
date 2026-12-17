@@ -13,6 +13,7 @@ use ghvisualize::conversation::{
     self, Author, ConvKind, ConvStatus, Conversation, Refusal, Report,
 };
 use ghvisualize::model::parse_utc_timestamp;
+use ghvisualize::presence;
 
 use super::{Args, UsageError, info, set_exit_status};
 
@@ -85,8 +86,97 @@ pub fn run(cmd: &str, rest: &[String], args: &Args) -> Result<()> {
                 release(id, name)
             }
         }
+        "agents" => {
+            if let Some(x) = rest.first() {
+                return Err(usage(format!("unexpected argument {x:?}")));
+            }
+            args.only(&["--all", "--json"])?;
+            agents(args.flag("--all"), args.flag("--json"))
+        }
         _ => unreachable!(),
     }
+}
+
+fn agents(all: bool, json: bool) -> Result<()> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let list: Vec<_> = presence::list()
+        .into_iter()
+        .filter(|p| all || p.is_active(now))
+        .collect();
+    let convs: Vec<Conversation> = conversation::list()
+        .into_iter()
+        .map(|(_, c)| c)
+        .filter(|c| c.status == ConvStatus::Open)
+        .collect();
+    let taken = |name: &str| -> Vec<&Conversation> {
+        convs
+            .iter()
+            .filter(|c| {
+                c.taken_by
+                    .as_ref()
+                    .is_some_and(|t| t.name.eq_ignore_ascii_case(name))
+            })
+            .collect()
+    };
+    if json {
+        let v: Vec<serde_json::Value> = list
+            .iter()
+            .map(|p| {
+                let mut v = serde_json::to_value(p).unwrap_or_default();
+                v["active"] = p.is_active(now).into();
+                v["waiting"] = p.is_waiting(now).into();
+                v["taken"] = taken(&p.name)
+                    .iter()
+                    .map(|c| serde_json::Value::from(c.id.clone()))
+                    .collect();
+                v
+            })
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&v)?);
+        return Ok(());
+    }
+    if list.is_empty() {
+        println!(
+            "{}",
+            if all {
+                "No agent has polled the inbox yet."
+            } else {
+                "No active agents (none polled in the last 20 minutes; --all lists every one)."
+            }
+        );
+    }
+    for p in &list {
+        let state = if p.is_waiting(now) {
+            "waiting in the inbox"
+        } else if p.is_active(now) {
+            "active"
+        } else {
+            "inactive"
+        };
+        println!("{} [{state}] last poll {}", p.name, ago(&p.last_poll));
+        if !p.last_action.is_empty() {
+            println!(
+                "    last action: {} {}",
+                p.last_action,
+                ago(&p.last_action_at)
+            );
+        }
+        for c in taken(&p.name) {
+            let turn = if c.waiting_for_agent() {
+                "working on it"
+            } else {
+                "waiting for the user"
+            };
+            println!("    has {} ({turn}): {}", c.id, c.title);
+        }
+        if !p.cwd.is_empty() {
+            println!("    runs in {} (pid {})", p.cwd, p.pid);
+        }
+    }
+    Ok(())
 }
 
 fn inbox(args: &Args) -> Result<()> {
@@ -108,6 +198,16 @@ fn inbox(args: &Args) -> Result<()> {
                 .ok_or_else(|| usage(format!("--timeout is a number of seconds, not {v:?}")))?,
         )),
     };
+    // Named agents show up in the ghvisualize window as active.
+    let heartbeat = |waiting: bool| {
+        if let Some(a) = agent {
+            if let Err(e) = presence::record_poll(a, waiting) {
+                eprintln!("warning: could not record the poll: {e:#}");
+            }
+        }
+    };
+    heartbeat(wait);
+    let mut beat = Instant::now();
     let started = Instant::now();
     let found: Vec<Conversation> = loop {
         let found: Vec<Conversation> = conversation::list()
@@ -125,8 +225,15 @@ fn inbox(args: &Args) -> Result<()> {
         if !found.is_empty() || !wait || timed_out {
             break found;
         }
+        if beat.elapsed() >= Duration::from_secs(presence::WAIT_REFRESH_SECS as u64) {
+            heartbeat(true);
+            beat = Instant::now();
+        }
         std::thread::sleep(Duration::from_secs(1));
     };
+    if wait {
+        heartbeat(false);
+    }
     set_exit_status(if found.is_empty() { EXIT_EMPTY } else { 0 });
     if args.flag("--json") {
         println!("{}", serde_json::to_string_pretty(&found)?);
@@ -195,7 +302,10 @@ fn take(id: &str, name: &str) -> Result<()> {
         return Err(missing(id));
     }
     match conversation::update(&path, |c| c.take(name).map_err(anyhow::Error::new)) {
-        Ok(true) => println!("Took {id}. Reply or report with --from {name}."),
+        Ok(true) => {
+            let _ = presence::record_action(name, &format!("took {id}"));
+            println!("Took {id}. Reply or report with --from {name}.");
+        }
         Ok(false) => println!("{id} was already yours."),
         Err(e) => return refused(id, e),
     }
@@ -212,7 +322,10 @@ fn release(id: &str, name: &str) -> Result<()> {
         Ok(c.taken_by.take().is_some())
     });
     match r {
-        Ok(true) => println!("Released {id}; other agents can take it."),
+        Ok(true) => {
+            let _ = presence::record_action(name, &format!("released {id}"));
+            println!("Released {id}; other agents can take it.");
+        }
         Ok(false) => println!("{id} was not taken."),
         Err(e) => return refused(id, e),
     }
@@ -252,6 +365,14 @@ fn reply(id: &str, body: &str, from: &str, report: Option<Report>) -> Result<()>
     });
     if let Err(e) = r {
         return refused(id, e);
+    }
+    if !from.is_empty() {
+        let action = match report {
+            Some(Report::Done) => format!("reported {id} done"),
+            Some(Report::Failed) => format!("reported {id} not done"),
+            None => format!("replied in {id}"),
+        };
+        let _ = presence::record_action(from, &action);
     }
     match report {
         Some(Report::Done) => println!("Reported {id} as done."),

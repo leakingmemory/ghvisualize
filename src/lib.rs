@@ -12,6 +12,7 @@ pub mod conversation;
 pub mod diff;
 pub mod merge;
 pub mod model;
+pub mod presence;
 pub mod question;
 pub mod review;
 pub mod stack;

@@ -10,6 +10,7 @@ use eframe::egui::{self, Color32, Key, KeyboardShortcut, Modifiers, RichText};
 use egui_extras::{Column, TableBuilder};
 
 use crate::about::About;
+use crate::agents_ui::AgentsView;
 use crate::backend;
 use crate::config::{Config, config_path};
 use crate::conversation::ConvKind;
@@ -79,6 +80,8 @@ pub struct App {
     diff_windows: Vec<DiffWindow>,
     /// File browsers of local clones.
     repo_browsers: Vec<RepoBrowser>,
+    /// Agents serving the inbox.
+    agents: AgentsView,
 }
 
 const RED: Color32 = Color32::from_rgb(220, 60, 60);
@@ -106,6 +109,7 @@ impl App {
             pr_dialogs: Vec::new(),
             diff_windows: Vec::new(),
             repo_browsers: Vec::new(),
+            agents: AgentsView::default(),
         };
         app.refresh_all(&cc.egui_ctx);
         app
@@ -691,8 +695,10 @@ impl App {
                 }
             });
 
-            // Right side: activity indicator.
+            // Right side: agents, and the activity indicator.
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                self.agents.indicator(ui);
+                ui.separator();
                 let busy = self.in_flight.len() + self.resolving;
                 if busy > 0 || self.picker_open {
                     ui.label(format!("{busy} pending"));
@@ -1090,6 +1096,8 @@ impl eframe::App for App {
 
         egui::Panel::top("menu").show(ui, |ui| self.menu_bar(ui));
         self.tasks.scan_if_due(&self.config.repos, ctx);
+        self.agents.scan_if_due();
+        self.agents.window(ctx, &self.tasks.conversations.open);
         for task in self.tasks.due_checks() {
             let tx = self.tx.clone();
             let ctx = ctx.clone();

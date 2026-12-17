@@ -35,6 +35,8 @@ ghvisualize window):
   reply     Answer a question (or tell the user something about a task).
   done      Report a task as done, or with --failed as not done.
   release   Give a taken question or task back to the other agents.
+  agents    List the agents serving the inbox (active: polled in the last
+            20 minutes) and what each has taken.
 
 Asking the user (when no chat prompt is available):
   ask       Ask the user a question in the ghvisualize window: options to
@@ -141,6 +143,9 @@ your inbox again.
 Options:
   --from NAME         Your name: list conversations addressed to you and
                       those for any agent (the user may address one agent).
+                      Polling with a name also records you as an active
+                      agent, shown in the ghvisualize window for 20 minutes
+                      after your last poll (refreshed while --wait blocks).
   --wait              Block until at least one conversation waits.
   --timeout SECONDS   Stop waiting after this long.
   --all               List every conversation, also those waiting for the
@@ -208,6 +213,33 @@ Options:
 
 Example:
   ghvisualize-agent reply t3 --from release-bot --body-file answer.md
+";
+
+pub const AGENTS: &str = "\
+ghvisualize-agent agents: the agents serving the inbox
+
+Usage:
+  ghvisualize-agent agents [--all] [--json]
+
+Every `inbox --from NAME` records NAME as an active agent; `take`,
+`release`, `reply` and `done` with --from record its last action. An agent
+counts as active for 20 minutes after its last poll. The ghvisualize window
+shows the same list (\"N active agents\" in the menu bar).
+
+Prints the active agents, most recently polled first:
+  <name> [waiting in the inbox|active|inactive] last poll <when>
+      last action: <e.g. took t3> <when>
+      has <ID> (working on it|waiting for the user): <title>
+      runs in <working directory> (pid <pid>)
+
+Options:
+  --all     Also list agents that have not polled for 20 minutes.
+  --json    Print a JSON array: {\"name\", \"last_poll\", \"waiting\",
+            \"active\", \"last_action\", \"last_action_at\", \"cwd\",
+            \"pid\", \"taken\": [conversation ids]}.
+
+Example:
+  ghvisualize-agent agents --all
 ";
 
 pub const TAKE: &str = "\
@@ -722,6 +754,9 @@ Where drafts are kept:
   GHVISUALIZE_REVIEWS_DIR overrides the directory. The app reads the same
   files, so it shows changes while the agent works.
 
+Agents' heartbeats are kept in ~/.local/share/ghvisualize/agents/
+  (GHVISUALIZE_AGENTS_DIR overrides it).
+
 Questions are kept in ~/.local/share/ghvisualize/questions/<ID>.json
   (GHVISUALIZE_QUESTIONS_DIR overrides it), conversations in
   ~/.local/share/ghvisualize/conversations/<ID>.json
@@ -741,6 +776,7 @@ pub fn command(name: &str) -> Option<&'static str> {
         "read" => READ,
         "reply" => REPLY,
         "take" => TAKE,
+        "agents" => AGENTS,
         "release" => RELEASE,
         "done" => DONE,
         "ask" => ASK,
@@ -760,13 +796,14 @@ pub fn command(name: &str) -> Option<&'static str> {
     })
 }
 
-pub const COMMANDS: [&str; 19] = [
+pub const COMMANDS: [&str; 20] = [
     "inbox",
     "take",
     "read",
     "reply",
     "done",
     "release",
+    "agents",
     "ask",
     "answer",
     "questions",
