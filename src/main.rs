@@ -6,6 +6,7 @@ mod app;
 mod diff_window;
 mod merge_dialog;
 mod pr_dialog;
+mod tasks;
 
 // The shared modules live in the library, so `crate::model` and friends keep
 // working in the app's own modules.

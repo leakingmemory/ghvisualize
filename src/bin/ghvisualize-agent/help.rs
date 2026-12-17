@@ -6,8 +6,10 @@ ghvisualize-agent: prepare a pull request review for a human reviewer
 
 The tool records review notes, staged line comments and an overall verdict
 in a local draft for one pull request. It never posts anything to GitHub.
-The reviewer sees the draft live in the ghvisualize app (the pull request's
-diff window), edits it there and decides what to post.
+Each draft with a verdict or staged comments becomes a review task in the
+ghvisualize app's main window; the reviewer opens it there (the pull
+request's diff window shows the draft live), edits it and decides what to
+post.
 
 Usage:
   ghvisualize-agent repos [options]

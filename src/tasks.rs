@@ -1,0 +1,244 @@
+//! Review tasks: agent drafts that wait for the reviewer's decision, listed
+//! in the main window so they can be opened, submitted or discarded there.
+
+use std::path::PathBuf;
+use std::time::{Duration, Instant, SystemTime};
+
+use eframe::egui::{self, Color32, RichText};
+
+use crate::agent::{self, ItemKind, ItemStatus, VerdictKind};
+use crate::model::RepoEntry;
+
+const GREEN: Color32 = Color32::from_rgb(60, 170, 80);
+const ORANGE: Color32 = Color32::from_rgb(230, 140, 40);
+const RED: Color32 = Color32::from_rgb(220, 60, 60);
+const TEAL: Color32 = Color32::from_rgb(40, 165, 165);
+
+/// How often the drafts directory is looked at.
+const SCAN_EVERY: Duration = Duration::from_secs(2);
+
+#[derive(Clone)]
+pub struct Task {
+    pub repo: RepoEntry,
+    /// The repository is in the monitored list (so its clone is known).
+    pub monitored: bool,
+    pub number: u64,
+    pub title: String,
+    pub verdict: Option<VerdictKind>,
+    pub to_post: usize,
+    pub left_out: usize,
+    pub notes: usize,
+    pub updated_at: String,
+    pub path: PathBuf,
+    /// When the draft file last changed, for sorting newest first.
+    modified: SystemTime,
+}
+
+pub enum TaskAction {
+    /// Open the pull request's diff window with the draft.
+    Review(Task),
+    /// Open it and go straight to the submit dialog.
+    Submit(Task),
+}
+
+#[derive(Default)]
+pub struct TaskList {
+    pub tasks: Vec<Task>,
+    scanned: Option<Instant>,
+    /// Draft waiting for "Discard?" to be confirmed.
+    confirm_discard: Option<PathBuf>,
+    pub error: Option<String>,
+    expanded: bool,
+}
+
+impl TaskList {
+    pub fn new() -> Self {
+        Self {
+            expanded: true,
+            ..Self::default()
+        }
+    }
+
+    /// Look for new and changed drafts every few seconds.
+    pub fn scan_if_due(&mut self, monitored: &[RepoEntry], ctx: &egui::Context) {
+        if self.scanned.is_none_or(|t| t.elapsed() >= SCAN_EVERY) {
+            self.scan(monitored);
+        }
+        ctx.request_repaint_after(SCAN_EVERY);
+    }
+
+    pub fn scan(&mut self, monitored: &[RepoEntry]) {
+        self.scanned = Some(Instant::now());
+        let mut tasks: Vec<Task> = agent::list_drafts()
+            .into_iter()
+            .filter(|(_, d)| d.needs_decision())
+            .map(|(path, d)| {
+                let known = monitored.iter().find(|r| {
+                    r.host.eq_ignore_ascii_case(&d.host)
+                        && r.owner.eq_ignore_ascii_case(&d.owner)
+                        && r.name.eq_ignore_ascii_case(&d.name)
+                });
+                let repo = known.cloned().unwrap_or_else(|| RepoEntry {
+                    path: String::new(),
+                    host: d.host.clone(),
+                    owner: d.owner.clone(),
+                    name: d.name.clone(),
+                });
+                let count = |kind: ItemKind, status: Option<ItemStatus>| {
+                    d.items
+                        .iter()
+                        .filter(|i| i.kind == kind && status.is_none_or(|s| i.status == s))
+                        .count()
+                };
+                let modified = std::fs::metadata(&path)
+                    .and_then(|m| m.modified())
+                    .unwrap_or(SystemTime::UNIX_EPOCH);
+                Task {
+                    monitored: known.is_some(),
+                    repo,
+                    number: d.number,
+                    title: d.title.clone(),
+                    verdict: d.verdict.as_ref().map(|v| v.kind),
+                    to_post: count(ItemKind::Comment, Some(ItemStatus::Pending)),
+                    left_out: count(ItemKind::Comment, Some(ItemStatus::Skipped)),
+                    notes: count(ItemKind::Note, None),
+                    updated_at: d.updated_at.clone(),
+                    path,
+                    modified,
+                }
+            })
+            .collect();
+        tasks.sort_by(|a, b| b.modified.cmp(&a.modified));
+        self.tasks = tasks;
+    }
+
+    /// The task list; returns what the user asked to do.
+    pub fn show(&mut self, ui: &mut egui::Ui) -> Option<TaskAction> {
+        let mut action = None;
+        let mut discard = None;
+        let now = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        ui.horizontal(|ui| {
+            let arrow = if self.expanded { "▼" } else { "▶" };
+            let title = RichText::new(format!("{arrow} Review tasks ({})", self.tasks.len()))
+                .strong()
+                .color(TEAL);
+            if ui
+                .add(egui::Label::new(title).sense(egui::Sense::click()))
+                .on_hover_text(
+                    "Reviews an agent prepared with ghvisualize-agent that wait for your \
+                     decision. Nothing is posted until you submit it.",
+                )
+                .clicked()
+            {
+                self.expanded = !self.expanded;
+            }
+        });
+        if !self.expanded {
+            return None;
+        }
+        if let Some(e) = &self.error {
+            ui.colored_label(RED, e);
+        }
+        egui::ScrollArea::vertical()
+            .id_salt("review-tasks")
+            .max_height(180.0)
+            .show(ui, |ui| {
+                for t in &self.tasks {
+                    ui.horizontal(|ui| {
+                        if ui
+                            .button("Review")
+                            .on_hover_text(
+                                "Open the diff with the agent's notes, comments and verdict",
+                            )
+                            .clicked()
+                        {
+                            action = Some(TaskAction::Review(t.clone()));
+                        }
+                        if ui
+                            .button("Submit…")
+                            .on_hover_text("Choose the verdict and comments and post the review")
+                            .clicked()
+                        {
+                            action = Some(TaskAction::Submit(t.clone()));
+                        }
+                        if self.confirm_discard.as_ref() == Some(&t.path) {
+                            if ui
+                                .button(RichText::new("Discard?").color(RED))
+                                .on_hover_text("Delete the draft; nothing is posted")
+                                .clicked()
+                            {
+                                discard = Some(t.path.clone());
+                            }
+                            if ui.button("Cancel").clicked() {
+                                self.confirm_discard = None;
+                            }
+                        } else if ui
+                            .button("🗑")
+                            .on_hover_text("Discard the draft without posting anything")
+                            .clicked()
+                        {
+                            self.confirm_discard = Some(t.path.clone());
+                        }
+                        ui.label(
+                            RichText::new(format!("{}/{}", t.repo.owner, t.repo.name)).strong(),
+                        )
+                        .on_hover_text(if t.monitored {
+                            format!("{}\n{}", t.repo.host, t.repo.path)
+                        } else {
+                            format!("{} (not in the monitored list)", t.repo.host)
+                        });
+                        ui.label(format!("#{}", t.number));
+                        match t.verdict {
+                            Some(v) => {
+                                let color = match v {
+                                    VerdictKind::RequestChanges => ORANGE,
+                                    _ => GREEN,
+                                };
+                                ui.colored_label(color, v.label());
+                            }
+                            None => {
+                                ui.weak("no verdict");
+                            }
+                        }
+                        let mut parts = Vec::new();
+                        if t.to_post > 0 {
+                            parts.push(format!(
+                                "{} comment{} to post",
+                                t.to_post,
+                                if t.to_post == 1 { "" } else { "s" }
+                            ));
+                        }
+                        if t.left_out > 0 {
+                            parts.push(format!("{} left out", t.left_out));
+                        }
+                        if t.notes > 0 {
+                            parts.push(format!(
+                                "{} note{}",
+                                t.notes,
+                                if t.notes == 1 { "" } else { "s" }
+                            ));
+                        }
+                        if !parts.is_empty() {
+                            ui.weak(parts.join(" · "));
+                        }
+                        ui.weak(crate::pr_dialog::since(&t.updated_at, now));
+                        if !t.title.is_empty() {
+                            ui.add(egui::Label::new(&t.title).truncate());
+                        }
+                    });
+                }
+            });
+        if let Some(path) = discard {
+            self.confirm_discard = None;
+            match std::fs::remove_file(&path) {
+                Ok(()) => self.error = None,
+                Err(e) => self.error = Some(format!("Could not discard {}: {e}", path.display())),
+            }
+            self.scanned = None;
+        }
+        action
+    }
+}

@@ -127,6 +127,13 @@ ghvisualize-agent list 123                       # or --json; remove 123 c3; cle
   every command, option and output format, so an agent can learn the tool
   from it alone.
 
+Every draft that still waits for a decision (a verdict, or staged comments
+neither posted nor left out) is a **review task** in a list above the
+repository table, newest first: repository, PR, recommended verdict and
+counts. **Review** opens the PR's diff with the draft, **Submit…** goes
+straight to the submit dialog, and 🗑 discards the draft without posting
+anything. A task disappears once its review is submitted.
+
 In the diff window the draft appears as an "Agent review" panel with the
 recommendation and general notes, and inline: teal agent notes and orange
 staged comments below their lines. Click a staged comment's header line to

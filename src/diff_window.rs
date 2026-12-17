@@ -962,7 +962,8 @@ impl DiffWindow {
         }
     }
 
-    fn open_submit_form(&mut self) {
+    /// Open the submit dialog (when there is a draft).
+    pub fn open_submit_form(&mut self) {
         let Some(d) = &self.draft else { return };
         let (event, body) = match &d.verdict {
             Some(v) => (

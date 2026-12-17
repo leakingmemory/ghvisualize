@@ -22,6 +22,9 @@ pub struct ReviewDraft {
     pub owner: String,
     pub name: String,
     pub number: u64,
+    /// The pull request's title when the agent last wrote the draft.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub title: String,
     /// The overall recommendation, if the agent gave one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verdict: Option<Verdict>,
@@ -200,6 +203,57 @@ impl ReviewDraft {
     pub fn is_empty(&self) -> bool {
         self.verdict.is_none() && self.items.is_empty()
     }
+
+    /// Something waits for the reviewer's decision: a verdict, or staged
+    /// comments that are neither posted nor left out.
+    pub fn needs_decision(&self) -> bool {
+        self.verdict.is_some()
+            || self
+                .items
+                .iter()
+                .any(|i| i.kind == ItemKind::Comment && i.status == ItemStatus::Pending)
+    }
+}
+
+/// Every draft in the drafts directory, with its file. Unreadable files are
+/// skipped.
+pub fn list_drafts() -> Vec<(PathBuf, ReviewDraft)> {
+    reviews_dir()
+        .map(|base| list_drafts_in(&base))
+        .unwrap_or_default()
+}
+
+fn list_drafts_in(base: &Path) -> Vec<(PathBuf, ReviewDraft)> {
+    let dirs = |p: &Path| -> Vec<PathBuf> {
+        std::fs::read_dir(p)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_dir() && p.file_name().is_some_and(|n| n != "cache"))
+            .collect()
+    };
+    let mut out = Vec::new();
+    for host in dirs(base) {
+        for owner in dirs(&host) {
+            for name in dirs(&owner) {
+                for e in std::fs::read_dir(&name).into_iter().flatten().flatten() {
+                    let p = e.path();
+                    let is_draft = p.extension().is_some_and(|x| x == "json")
+                        && p.file_stem()
+                            .and_then(|s| s.to_str())
+                            .is_some_and(|s| s.parse::<u64>().is_ok());
+                    if !is_draft {
+                        continue;
+                    }
+                    if let Ok(Some(d)) = load(&p) {
+                        out.push((p, d));
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Where drafts are kept. `GHVISUALIZE_REVIEWS_DIR` overrides it. Inside
@@ -453,6 +507,51 @@ diff --git a/src/a.rs b/src/a.rs
         assert!(check_line(&d, "src/a.rs", 21, None, Side::Old).is_ok());
         assert!(check_line(&d, "src/a.rs", 22, None, Side::Old).is_err());
         assert!(check_line(&d, "other.rs", 1, None, Side::New).is_err());
+    }
+
+    #[test]
+    fn lists_drafts_that_need_a_decision() {
+        let base = std::env::temp_dir().join(format!("ghvisualize-test-{}", std::process::id()));
+        let repo = RepoEntry {
+            path: String::new(),
+            host: "github.com".into(),
+            owner: "o".into(),
+            name: "r".into(),
+        };
+        let dir = base.join("github.com/o/r");
+        let mut with_verdict = ReviewDraft::new(&repo, 1);
+        with_verdict.verdict = Some(Verdict {
+            kind: VerdictKind::Approve,
+            body: String::new(),
+            commit: "c".into(),
+            created_at: String::new(),
+        });
+        save(&dir.join("1.json"), &mut with_verdict).unwrap();
+        let mut notes_only = ReviewDraft::new(&repo, 2);
+        notes_only.add(DraftItem {
+            id: String::new(),
+            kind: ItemKind::Note,
+            path: None,
+            line: None,
+            start_line: None,
+            side: Side::New,
+            body: "n".into(),
+            commit: "c".into(),
+            status: ItemStatus::Pending,
+            created_at: String::new(),
+        });
+        save(&dir.join("2.json"), &mut notes_only).unwrap();
+        // Caches and other files are not drafts.
+        write_atomic(&dir.join("cache/prs.json"), b"{}").unwrap();
+        write_atomic(&dir.join("notes.json"), b"{}").unwrap();
+
+        let mut found = list_drafts_in(&base);
+        found.sort_by_key(|(_, d)| d.number);
+        let numbers: Vec<u64> = found.iter().map(|(_, d)| d.number).collect();
+        assert_eq!(numbers, vec![1, 2]);
+        assert!(found[0].1.needs_decision());
+        assert!(!found[1].1.needs_decision());
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]

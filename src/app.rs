@@ -12,6 +12,7 @@ use crate::config::{Config, config_path};
 use crate::diff_window::{DiffAction, DiffWindow, diff_key};
 use crate::model::*;
 use crate::pr_dialog::{AuthorFilter, DialogAction, PrDialog};
+use crate::tasks::{TaskAction, TaskList};
 
 enum Msg {
     Status(String, RepoStatus),
@@ -37,6 +38,9 @@ enum Msg {
     Reviews(String, Result<Vec<crate::model::Review>, String>),
     /// A thread, comment or review action finished in that diff window.
     ThreadOpDone(String, Result<String, String>),
+    /// A review task's pull request was fetched; open its diff window (and
+    /// the submit dialog when the flag is set).
+    TaskPullRequest(RepoEntry, u64, Result<PullRequest, String>, bool),
 }
 
 const ADD_SHORTCUT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::O);
@@ -53,6 +57,10 @@ pub struct App {
     /// Directories currently being resolved into repo entries.
     resolving: usize,
     message: Option<(String, bool)>, // (text, is_error)
+    /// Agent drafts waiting for a decision.
+    tasks: TaskList,
+    /// Diff windows being opened for review tasks.
+    opening_tasks: HashSet<String>,
     last_refresh: Option<Instant>,
     pending_remove: Option<String>,
     about: About,
@@ -79,6 +87,8 @@ impl App {
             picker_open: false,
             resolving: 0,
             message: None,
+            tasks: TaskList::new(),
+            opening_tasks: HashSet::new(),
             last_refresh: None,
             pending_remove: None,
             about: About::default(),
@@ -199,6 +209,30 @@ impl App {
                         if ok {
                             self.fetch_threads(idx, ctx);
                         }
+                    }
+                }
+                Msg::TaskPullRequest(repo, number, result, submit) => {
+                    self.opening_tasks.remove(&diff_key(&repo, number));
+                    match result {
+                        Ok(pr) => {
+                            if self
+                                .message
+                                .as_ref()
+                                .is_some_and(|(m, _)| m.starts_with("Opening #"))
+                            {
+                                self.message = None;
+                            }
+                            self.open_diff(repo.clone(), pr, None, ctx);
+                            if submit {
+                                let key = diff_key(&repo, number);
+                                if let Some(w) =
+                                    self.diff_windows.iter_mut().find(|w| w.key() == key)
+                                {
+                                    w.open_submit_form();
+                                }
+                            }
+                        }
+                        Err(e) => self.message = Some((e, true)),
                     }
                 }
                 Msg::PullRequestDiff(key, result) => {
@@ -353,6 +387,36 @@ impl App {
             }
         }
         self.diff_windows.retain(|w| w.open);
+    }
+
+    /// Open a review task: its pull request's diff window, fetching the pull
+    /// request first when the window is not open yet.
+    fn open_task(&mut self, task: crate::tasks::Task, submit: bool, ctx: &egui::Context) {
+        let key = diff_key(&task.repo, task.number);
+        if let Some(w) = self.diff_windows.iter_mut().find(|w| w.key() == key) {
+            w.open = true;
+            ctx.move_to_top(egui::LayerId::new(
+                egui::Order::Middle,
+                egui::Id::unique(("pr-diff", key)),
+            ));
+            if submit {
+                w.open_submit_form();
+            }
+            return;
+        }
+        if !self.opening_tasks.insert(key) {
+            return;
+        }
+        self.message = Some((format!("Opening #{}…", task.number), false));
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let result = backend::fetch_pull_request(&task.repo, task.number)
+                .map(|(pr, _)| pr)
+                .map_err(|e| format!("Could not open #{}: {e:#}", task.number));
+            let _ = tx.send(Msg::TaskPullRequest(task.repo, task.number, result, submit));
+            ctx.request_repaint();
+        });
     }
 
     /// Show the diff window of a pull request, loading the diff if it is new.
@@ -877,6 +941,17 @@ impl eframe::App for App {
         ctx.request_repaint_after(Duration::from_secs(30));
 
         egui::Panel::top("menu").show(ui, |ui| self.menu_bar(ui));
+        self.tasks.scan_if_due(&self.config.repos, ctx);
+        if !self.tasks.tasks.is_empty() || self.tasks.error.is_some() {
+            let action = egui::Panel::top("review-tasks")
+                .show(ui, |ui| self.tasks.show(ui))
+                .inner;
+            match action {
+                Some(TaskAction::Review(t)) => self.open_task(t, false, ctx),
+                Some(TaskAction::Submit(t)) => self.open_task(t, true, ctx),
+                None => {}
+            }
+        }
         if self.message.is_some() {
             egui::Panel::bottom("message").show(ui, |ui| self.message_bar(ui));
         }

@@ -573,6 +573,7 @@ fn add_item(repo: &RepoEntry, number: u64, path: &Path, kind: ItemKind, args: &A
         }
     }
     let mut draft = agent::load(path)?.unwrap_or_else(|| ReviewDraft::new(repo, number));
+    draft.title = pr.title.clone();
     let item = DraftItem {
         id: String::new(),
         kind,
@@ -617,6 +618,7 @@ fn set_verdict(
         .with_context(|| format!("fetching pull request #{number}"))?;
     let mut draft = agent::load(path)?.unwrap_or_else(|| ReviewDraft::new(repo, number));
     let replaced = draft.verdict.is_some();
+    draft.title = pr.title.clone();
     draft.verdict = Some(Verdict {
         kind,
         body,
