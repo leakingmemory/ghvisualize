@@ -1399,6 +1399,33 @@ fn fetch_local(path: &str) -> Section<LocalSummary> {
     Ok(s)
 }
 
+/// The files of a clone's working tree (tracked, plus untracked ones git does
+/// not ignore), sorted, and the checked-out branch (or "HEAD" when detached).
+pub fn list_files(path: &str) -> Result<(Vec<String>, String)> {
+    let out = run(git().args([
+        "-C",
+        path,
+        "-c",
+        "core.quotePath=false",
+        "ls-files",
+        "-z",
+        "--cached",
+        "--others",
+        "--exclude-standard",
+    ]))?;
+    let mut files: Vec<String> = out
+        .split('\0')
+        .filter(|f| !f.is_empty())
+        .map(String::from)
+        .collect();
+    files.sort();
+    files.dedup();
+    let branch = run(git().args(["-C", path, "rev-parse", "--abbrev-ref", "HEAD"]))
+        .map(|b| b.trim().to_string())
+        .unwrap_or_else(|_| "HEAD".into());
+    Ok((files, branch))
+}
+
 /// Optionally `git fetch` the local clone so ahead/behind is up to date.
 pub fn git_fetch(path: &str, host: &str) -> Result<()> {
     run(git()
@@ -1902,6 +1929,17 @@ mod live {
                 "unexpected error (schema problem?): {e}"
             );
         }
+    }
+
+    /// REPO_DIR=<clone>: lists its files and branch.
+    #[test]
+    #[ignore]
+    fn live_list_files() {
+        let dir = std::env::var("REPO_DIR").unwrap();
+        let (files, branch) = super::list_files(&dir).unwrap();
+        println!("{} files on {branch}; first: {:?}", files.len(), &files[..files.len().min(5)]);
+        assert!(!files.is_empty());
+        assert!(files.windows(2).all(|w| w[0] < w[1]));
     }
 
     #[test]

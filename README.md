@@ -38,6 +38,12 @@ or `[bot]` accounts). An orange "N for you" counts the PRs that request your
 review, directly or through a team, and opens them on GitHub. Hover the
 total for the draft / approved / changes requested / awaiting review split.
 
+Click a repository's name to browse its local clone: a folder tree of the
+working tree's files (tracked, and untracked ones git does not ignore), a
+path filter, and the chosen file with line numbers. Right-click a line to
+ask an agent about it or give it a task (see Agent reviews below);
+right-click the name to open the repository on GitHub instead.
+
 Click the pull request count to open a window listing the repo's open pull
 requests: title and labels, author, review state and requested reviewers, CI
 status, merge conflicts, branch, size and last update, with a filter, an

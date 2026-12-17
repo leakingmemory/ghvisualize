@@ -12,6 +12,7 @@ use crate::config::{Config, config_path};
 use crate::diff_window::{DiffAction, DiffWindow, diff_key};
 use crate::model::*;
 use crate::pr_dialog::{AuthorFilter, DialogAction, PrDialog};
+use crate::repo_browser::{BrowserAction, RepoBrowser};
 use crate::tasks::{TaskAction, TaskList};
 
 enum Msg {
@@ -38,6 +39,8 @@ enum Msg {
     Reviews(String, Result<Vec<crate::model::Review>, String>),
     /// A thread, comment or review action finished in that diff window.
     ThreadOpDone(String, Result<String, String>),
+    /// The files and branch of the clone of the repository with this key.
+    RepoFiles(String, Result<(Vec<String>, String), String>),
     /// A review task's pull request was fetched; open its diff window (and
     /// the submit dialog when the flag is set).
     TaskPullRequest(RepoEntry, u64, Result<PullRequest, String>, bool),
@@ -70,6 +73,8 @@ pub struct App {
     pr_dialogs: Vec<PrDialog>,
     /// Open diff windows; dropped when closed, as diffs can be large.
     diff_windows: Vec<DiffWindow>,
+    /// File browsers of local clones.
+    repo_browsers: Vec<RepoBrowser>,
 }
 
 const RED: Color32 = Color32::from_rgb(220, 60, 60);
@@ -96,6 +101,7 @@ impl App {
             about: About::default(),
             pr_dialogs: Vec::new(),
             diff_windows: Vec::new(),
+            repo_browsers: Vec::new(),
         };
         app.refresh_all(&cc.egui_ctx);
         app
@@ -197,6 +203,11 @@ impl App {
                             // Show the posted comments as GitHub threads.
                             self.fetch_threads(idx, ctx);
                         }
+                    }
+                }
+                Msg::RepoFiles(key, result) => {
+                    if let Some(b) = self.repo_browsers.iter_mut().find(|b| b.key() == key) {
+                        b.set_files(result);
                     }
                 }
                 Msg::Reviews(key, result) => {
@@ -421,6 +432,19 @@ impl App {
             }
         }
         self.diff_windows.retain(|w| w.open);
+        for idx in 0..self.repo_browsers.len() {
+            match self.repo_browsers[idx].show(ctx) {
+                BrowserAction::None => {}
+                BrowserAction::Reload => self.load_files(idx, ctx),
+                BrowserAction::AskAgent(kind, r, message) => {
+                    let repo = self.repo_browsers[idx].repo.clone();
+                    self.tasks
+                        .conversations
+                        .start_with(kind, Some(repo), None, vec![r], message);
+                }
+            }
+        }
+        self.repo_browsers.retain(|b| b.open);
     }
 
     /// Open a review task: its pull request's diff window, fetching the pull
@@ -527,10 +551,45 @@ impl App {
         });
     }
 
+    /// Show the file browser of a repository's clone, opening it if needed.
+    fn browse(&mut self, repo: &RepoEntry, ctx: &egui::Context) {
+        if let Some(b) = self
+            .repo_browsers
+            .iter_mut()
+            .find(|b| b.key() == repo.key())
+        {
+            b.open = true;
+            ctx.move_to_top(egui::LayerId::new(
+                egui::Order::Middle,
+                egui::Id::unique(("repo-browser", repo.key().to_string())),
+            ));
+            return;
+        }
+        self.repo_browsers.push(RepoBrowser::new(repo.clone()));
+        self.load_files(self.repo_browsers.len() - 1, ctx);
+    }
+
+    fn load_files(&mut self, idx: usize, ctx: &egui::Context) {
+        let b = &mut self.repo_browsers[idx];
+        if b.loading {
+            return;
+        }
+        b.loading = true;
+        let (path, key) = (b.repo.path.clone(), b.key());
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let result = backend::list_files(&path).map_err(|e| format!("{e:#}"));
+            let _ = tx.send(Msg::RepoFiles(key, result));
+            ctx.request_repaint();
+        });
+    }
+
     fn remove(&mut self, key: &str) {
         self.config.repos.retain(|r| r.key() != key);
         self.pr_dialogs.retain(|d| d.repo.key() != key);
         self.diff_windows.retain(|w| w.repo.key() != key);
+        self.repo_browsers.retain(|b| b.repo.key() != key);
         self.statuses.remove(key);
         self.save();
     }
@@ -658,6 +717,7 @@ impl App {
         let mut to_refresh = Vec::new();
         let mut show_prs = None;
         let mut to_remove = None;
+        let mut to_browse: Option<RepoEntry> = None;
 
         let headers = [
             ("Repository", "Remote repository; hover for the local path"),
@@ -710,8 +770,24 @@ impl App {
                     let loading = self.in_flight.contains(&key);
                     body.row(26.0, |mut row| {
                         row.col(|ui| {
-                            ui.hyperlink_to(repo.display_name(), repo.web_url(""))
-                                .on_hover_text(format!("{}\n{}", repo.web_url(""), repo.path));
+                            let name = ui.link(repo.display_name()).on_hover_text(format!(
+                                "Browse the files of the local clone\n{}\nRight-click to \
+                                 open it on GitHub",
+                                repo.path
+                            ));
+                            if name.clicked() {
+                                to_browse = Some(repo.clone());
+                            }
+                            name.context_menu(|ui| {
+                                if ui.button("Browse files").clicked() {
+                                    to_browse = Some(repo.clone());
+                                    ui.close();
+                                }
+                                if ui.button("Open on GitHub").clicked() {
+                                    ui.ctx().open_url(egui::OpenUrl::new_tab(repo.web_url("")));
+                                    ui.close();
+                                }
+                            });
                         });
                         row.col(|ui| {
                             section(ui, status.map(|s| &s.local), loading, |ui, l| {
@@ -800,6 +876,9 @@ impl App {
 
         for r in to_refresh {
             self.refresh(&r, &ctx);
+        }
+        if let Some(r) = to_browse {
+            self.browse(&r, &ctx);
         }
         if let Some((r, authors)) = show_prs {
             self.open_pull_requests(&r, authors, &ctx);

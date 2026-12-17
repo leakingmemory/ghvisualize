@@ -8,6 +8,7 @@ mod diff_window;
 mod merge_dialog;
 mod pr_dialog;
 mod question_ui;
+mod repo_browser;
 mod tasks;
 
 // The shared modules live in the library, so `crate::model` and friends keep
