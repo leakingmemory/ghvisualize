@@ -12,6 +12,7 @@ use egui_extras::{Column, TableBuilder};
 use crate::about::About;
 use crate::backend;
 use crate::config::{Config, config_path};
+use crate::conversation::ConvKind;
 use crate::diff_window::{DiffAction, DiffWindow, diff_key};
 use crate::model::*;
 use crate::pr_dialog::{AuthorFilter, DialogAction, PrDialog};
@@ -721,6 +722,7 @@ impl App {
         let mut show_prs = None;
         let mut to_remove = None;
         let mut to_browse: Option<RepoEntry> = None;
+        let mut to_ask: Option<(ConvKind, RepoEntry)> = None;
 
         let headers = [
             ("Repository", "Remote repository; hover for the local path"),
@@ -775,7 +777,7 @@ impl App {
                         row.col(|ui| {
                             let name = ui.link(repo.display_name()).on_hover_text(format!(
                                 "Browse the files of the local clone\n{}\nRight-click to \
-                                 open it on GitHub",
+                                 open it on GitHub or ask an agent about it",
                                 repo.path
                             ));
                             if name.clicked() {
@@ -788,6 +790,18 @@ impl App {
                                 }
                                 if ui.button("Open on GitHub").clicked() {
                                     ui.ctx().open_url(egui::OpenUrl::new_tab(repo.web_url("")));
+                                    ui.close();
+                                }
+                                ui.separator();
+                                if ui.button("Ask an agent about this repository…").clicked() {
+                                    to_ask = Some((ConvKind::Question, repo.clone()));
+                                    ui.close();
+                                }
+                                if ui
+                                    .button("Give an agent a task for this repository…")
+                                    .clicked()
+                                {
+                                    to_ask = Some((ConvKind::Task, repo.clone()));
                                     ui.close();
                                 }
                             });
@@ -882,6 +896,11 @@ impl App {
         }
         if let Some(r) = to_browse {
             self.browse(&r, &ctx);
+        }
+        if let Some((kind, repo)) = to_ask {
+            self.tasks
+                .conversations
+                .start_with(kind, Some(repo), None, Vec::new(), String::new());
         }
         if let Some((r, authors)) = show_prs {
             self.open_pull_requests(&r, authors, &ctx);

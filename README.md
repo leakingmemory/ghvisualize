@@ -42,7 +42,9 @@ Click a repository's name to browse its local clone: a folder tree of the
 working tree's files (tracked, and untracked ones git does not ignore), a
 path filter, and the chosen file with line numbers. Right-click a line to
 ask an agent about it or give it a task (see Agent reviews below);
-right-click the name to open the repository on GitHub instead.
+right-click the name to open the repository on GitHub instead, or to ask
+an agent about the repository or give it a task for it (the Ask an agent
+dialog opens with the repository chosen).
 
 Click the pull request count to open a window listing the repo's open pull
 requests: title and labels, author, review state and requested reviewers, CI
