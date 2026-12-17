@@ -377,13 +377,20 @@ pub fn reviews_dir() -> Option<PathBuf> {
     if let Some(d) = std::env::var_os("GHVISUALIZE_REVIEWS_DIR") {
         return Some(PathBuf::from(d));
     }
+    data_dir().map(|d| d.join("reviews"))
+}
+
+/// ghvisualize's data directory, shared by the app and ghvisualize-agent.
+/// Inside Flatpak, the host's (the app has host file access) so the app and
+/// a ghvisualize-agent run outside the sandbox see the same files.
+pub fn data_dir() -> Option<PathBuf> {
     if Path::new("/.flatpak-info").exists() {
         let data = std::env::var_os("HOST_XDG_DATA_HOME")
             .map(PathBuf::from)
             .or_else(|| std::env::var_os("HOME").map(|h| Path::new(&h).join(".local/share")))?;
-        return Some(data.join("ghvisualize").join("reviews"));
+        return Some(data.join("ghvisualize"));
     }
-    directories::ProjectDirs::from("", "", "ghvisualize").map(|d| d.data_dir().join("reviews"))
+    directories::ProjectDirs::from("", "", "ghvisualize").map(|d| d.data_dir().to_path_buf())
 }
 
 fn repo_dir(host: &str, owner: &str, name: &str) -> Result<PathBuf> {

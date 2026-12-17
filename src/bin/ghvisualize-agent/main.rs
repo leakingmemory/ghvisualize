@@ -17,20 +17,35 @@ use ghvisualize::{backend, diff};
 
 mod help;
 mod info;
+mod questions;
 
 /// Flags (options without a value) the tool knows.
-const FLAGS: [&str; 5] = [
+const FLAGS: [&str; 8] = [
     "--json",
     "--refresh",
     "--no-counts",
     "--review-requested",
     "--no-drafts",
+    "--multiple",
+    "--wait",
+    "--all",
 ];
+
+/// Options that may be given more than once.
+const REPEATABLE: [&str; 2] = ["--option", "--ref"];
+
+/// The exit status when a command succeeds; `answer` uses others to say
+/// whether the question was answered.
+static EXIT_STATUS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+fn set_exit_status(code: u8) {
+    EXIT_STATUS.store(code, std::sync::atomic::Ordering::Relaxed);
+}
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match run(args) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(()) => ExitCode::from(EXIT_STATUS.load(std::sync::atomic::Ordering::Relaxed)),
         Err(e) => {
             eprintln!("ghvisualize-agent: {e:#}");
             ExitCode::FAILURE
@@ -86,7 +101,8 @@ impl Args {
                 "-h" | "--help" => a.help = true,
                 "-V" | "--version" => a.version = true,
                 "-C" | "--repo" | "-R" | "--repo-name" | "--body" | "--body-file" | "--file"
-                | "--line" | "--start-line" | "--side" | "--max-age" | "--author" | "--limit" => {
+                | "--line" | "--start-line" | "--side" | "--max-age" | "--author" | "--limit"
+                | "--title" | "--option" | "--ref" | "--text" | "--pr" | "--from" | "--timeout" => {
                     let Some(v) = it.next() else {
                         usage!("{arg} needs a value");
                     };
@@ -95,7 +111,9 @@ impl Args {
                         "-R" => "--repo-name".into(),
                         _ => arg,
                     };
-                    if a.options.iter().any(|(n, _)| *n == name) {
+                    if !REPEATABLE.contains(&name.as_str())
+                        && a.options.iter().any(|(n, _)| *n == name)
+                    {
                         usage!("{name} given twice");
                     }
                     a.options.push((name, v));
@@ -104,7 +122,9 @@ impl Args {
                     let (k, v) = s.split_once('=').unwrap();
                     let again = Args::parse(vec![k.to_string(), v.to_string()])?;
                     for (n, v) in again.options {
-                        if a.options.iter().any(|(x, _)| *x == n) {
+                        if !REPEATABLE.contains(&n.as_str())
+                            && a.options.iter().any(|(x, _)| *x == n)
+                        {
                             usage!("{n} given twice");
                         }
                         a.options.push((n, v));
@@ -167,6 +187,15 @@ impl Args {
             Some("old") | Some("left") => Ok(Side::Old),
             Some(s) => usage!("--side is new or old, not {s:?}"),
         }
+    }
+
+    /// Every value of a repeatable option, in order.
+    fn all(&self, name: &str) -> Vec<&str> {
+        self.options
+            .iter()
+            .filter(|(n, _)| n == name)
+            .map(|(_, v)| v.as_str())
+            .collect()
     }
 
     fn flag(&self, name: &str) -> bool {
@@ -276,6 +305,9 @@ fn run(raw: Vec<String>) -> Result<()> {
     };
     if cmd == "repos" || cmd == "prs" {
         return run_listing(cmd, rest, &args).map_err(with_hint);
+    }
+    if ["ask", "answer", "questions", "withdraw"].contains(&cmd) {
+        return questions::run(cmd, rest, &args).map_err(with_hint);
     }
     let number: u64 = rest
         .first()

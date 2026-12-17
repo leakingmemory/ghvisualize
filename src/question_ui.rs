@@ -1,0 +1,342 @@
+//! Questions from agents in the main window's task list, and the dialog for
+//! answering them.
+
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::time::SystemTime;
+
+use eframe::egui::{self, Color32, RichText};
+
+use crate::model::RepoEntry;
+use crate::question::{self, FileRef, Question, Status, TextAnswer};
+
+const RED: Color32 = Color32::from_rgb(220, 60, 60);
+const PURPLE: Color32 = Color32::from_rgb(150, 110, 230);
+/// Lines of a referenced file shown at most.
+const MAX_SNIPPET: usize = 40;
+
+pub enum QuestionAction {
+    /// Open the pull request a question is about.
+    OpenPr(RepoEntry, u64),
+}
+
+struct AnswerForm {
+    path: PathBuf,
+    q: Question,
+    repo: Option<RepoEntry>,
+    /// Chosen option (single choice).
+    choice: Option<usize>,
+    /// Chosen options (multiple choice).
+    chosen: Vec<bool>,
+    text: String,
+    /// The referenced lines, read from the clone when the dialog opens.
+    snippets: Vec<(FileRef, Result<Vec<(u32, String)>, String>)>,
+    error: Option<String>,
+}
+
+#[derive(Default)]
+pub struct QuestionTasks {
+    /// Open questions, oldest first.
+    pub open: Vec<(PathBuf, Question)>,
+    seen: HashSet<String>,
+    scanned_once: bool,
+    form: Option<AnswerForm>,
+    pub error: Option<String>,
+}
+
+impl QuestionTasks {
+    /// Re-read the questions. Returns true when a new one arrived (not on
+    /// the first scan, so starting the app does not count).
+    pub fn scan(&mut self) -> bool {
+        self.open = question::list()
+            .into_iter()
+            .filter(|(_, q)| q.status == Status::Pending)
+            .collect();
+        let mut new = false;
+        for (_, q) in &self.open {
+            if self.seen.insert(q.id.clone()) && self.scanned_once {
+                new = true;
+            }
+        }
+        self.scanned_once = true;
+        // A question withdrawn while its dialog is open closes the dialog.
+        if let Some(f) = &self.form {
+            if !self.open.iter().any(|(p, _)| *p == f.path) {
+                self.form = None;
+                self.error = Some("The question was withdrawn or answered elsewhere.".into());
+            }
+        }
+        new
+    }
+
+    /// The question's repository, with the clone path from the monitored
+    /// list when the question does not name one that exists.
+    fn repo_of(q: &Question, monitored: &[RepoEntry]) -> Option<RepoEntry> {
+        let c = q.context.as_ref()?;
+        let known = monitored.iter().find(|r| {
+            r.host.eq_ignore_ascii_case(&c.host)
+                && r.owner.eq_ignore_ascii_case(&c.owner)
+                && r.name.eq_ignore_ascii_case(&c.name)
+        });
+        let path = if !c.path.is_empty() && std::path::Path::new(&c.path).is_dir() {
+            c.path.clone()
+        } else {
+            known.map(|r| r.path.clone()).unwrap_or_default()
+        };
+        Some(RepoEntry {
+            path,
+            host: c.host.clone(),
+            owner: c.owner.clone(),
+            name: c.name.clone(),
+        })
+    }
+
+    /// One row per open question.
+    pub fn rows(&mut self, ui: &mut egui::Ui, monitored: &[RepoEntry]) -> Option<QuestionAction> {
+        let mut action = None;
+        let mut open_form = None;
+        let now = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        for (path, q) in &self.open {
+            ui.horizontal(|ui| {
+                if ui
+                    .button("Answer…")
+                    .on_hover_text("Read the question and answer it, or decline")
+                    .clicked()
+                {
+                    open_form = Some((path.clone(), q.clone()));
+                }
+                ui.label(RichText::new(format!("❓ {}", q.id)).strong().color(PURPLE));
+                ui.label(RichText::new(&q.title).strong());
+                if let Some(c) = &q.context {
+                    let mut about = format!("{}/{}", c.owner, c.name);
+                    if let Some(n) = c.pr {
+                        about.push_str(&format!(" #{n}"));
+                    }
+                    let refs: Vec<String> = c.refs.iter().map(FileRef::display).collect();
+                    let r = ui.weak(about);
+                    if !refs.is_empty() {
+                        r.on_hover_text(refs.join("\n"));
+                    }
+                    if let (Some(n), Some(repo)) = (c.pr, Self::repo_of(q, monitored)) {
+                        if ui
+                            .small_button("PR")
+                            .on_hover_text("Open the pull request")
+                            .clicked()
+                        {
+                            action = Some(QuestionAction::OpenPr(repo, n));
+                        }
+                    }
+                }
+                let mut meta = crate::pr_dialog::since(&q.created_at, now);
+                if !q.asked_by.is_empty() {
+                    meta = format!("{meta} by {}", q.asked_by);
+                }
+                ui.weak(meta);
+            });
+        }
+        if let Some((path, q)) = open_form {
+            let repo = Self::repo_of(&q, monitored);
+            let snippets = match (&q.context, &repo) {
+                (Some(c), Some(r)) if !r.path.is_empty() => c
+                    .refs
+                    .iter()
+                    .map(|f| {
+                        (
+                            f.clone(),
+                            question::read_lines(&r.path, f, MAX_SNIPPET)
+                                .map_err(|e| format!("{e:#}")),
+                        )
+                    })
+                    .collect(),
+                (Some(c), _) => c
+                    .refs
+                    .iter()
+                    .map(|f| (f.clone(), Err("the local clone is unknown".to_string())))
+                    .collect(),
+                _ => Vec::new(),
+            };
+            self.form = Some(AnswerForm {
+                chosen: vec![false; q.options.len()],
+                path,
+                repo,
+                choice: None,
+                text: String::new(),
+                snippets,
+                error: None,
+                q,
+            });
+        }
+        action
+    }
+
+    /// The answer dialog, when open.
+    pub fn dialog(&mut self, ctx: &egui::Context) -> Option<QuestionAction> {
+        let form = self.form.as_mut()?;
+        let mut action = None;
+        let mut close = false;
+        let mut submit: Option<Status> = None;
+        let response =
+            egui::Modal::new(egui::Id::unique(("answer-question", &form.q.id))).show(ctx, |ui| {
+                ui.set_width(680.0);
+                let q = &form.q;
+                ui.heading(&q.title);
+                let mut meta = format!("{} · asked {}", q.id, q.created_at);
+                if !q.asked_by.is_empty() {
+                    meta.push_str(&format!(" by {}", q.asked_by));
+                }
+                ui.weak(meta);
+                if let Some(c) = &q.context {
+                    ui.horizontal(|ui| {
+                        ui.label(format!("About {}/{}", c.owner, c.name));
+                        if let Some(n) = c.pr {
+                            let link = ui.link(format!("#{n}"));
+                            if let Some(repo) = &form.repo {
+                                if link.on_hover_text("Open the pull request").clicked() {
+                                    action = Some(QuestionAction::OpenPr(repo.clone(), n));
+                                }
+                            }
+                        }
+                    });
+                }
+                ui.separator();
+                egui::ScrollArea::vertical()
+                    .id_salt("question-body")
+                    .max_height(420.0)
+                    .show(ui, |ui| {
+                        ui.label(&q.body);
+                        for (r, lines) in &form.snippets {
+                            ui.add_space(6.0);
+                            ui.label(RichText::new(r.display()).monospace().strong());
+                            match lines {
+                                Ok(lines) if lines.is_empty() => {
+                                    ui.weak("(the whole file)");
+                                }
+                                Ok(lines) => {
+                                    let text: String = lines
+                                        .iter()
+                                        .map(|(n, l)| {
+                                            format!("{n:>5}  {}\n", l.replace('\t', "    "))
+                                        })
+                                        .collect();
+                                    egui::Frame::group(ui.style()).show(ui, |ui| {
+                                        ui.label(RichText::new(text.trim_end()).monospace());
+                                    });
+                                }
+                                Err(e) => {
+                                    ui.colored_label(RED, e);
+                                }
+                            }
+                        }
+                    });
+                ui.separator();
+                if !q.options.is_empty() {
+                    for (i, o) in q.options.iter().enumerate() {
+                        let label = RichText::new(&o.label).strong();
+                        if q.multiple {
+                            ui.checkbox(&mut form.chosen[i], label)
+                        } else {
+                            ui.radio_value(&mut form.choice, Some(i), label)
+                        };
+                        if !o.description.is_empty() {
+                            ui.indent(("desc", i), |ui| {
+                                ui.weak(&o.description);
+                            });
+                        }
+                    }
+                }
+                if q.text != TextAnswer::None {
+                    ui.add_space(4.0);
+                    ui.add(
+                        egui::TextEdit::multiline(&mut form.text)
+                            .hint_text(match q.text {
+                                TextAnswer::Required => "Your answer (required)",
+                                _ => "Your answer (optional; also the reason when declining)",
+                            })
+                            .desired_rows(4)
+                            .desired_width(f32::INFINITY),
+                    );
+                } else {
+                    ui.add_space(4.0);
+                    ui.add(
+                        egui::TextEdit::singleline(&mut form.text)
+                            .hint_text("Reason, only when declining (optional)")
+                            .desired_width(f32::INFINITY),
+                    );
+                }
+                if let Some(e) = &form.error {
+                    ui.colored_label(RED, e);
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("Answer").clicked() {
+                        submit = Some(Status::Answered);
+                    }
+                    if ui
+                        .button("Decline")
+                        .on_hover_text(
+                            "Do not answer; the agent decides itself (the text, if any, is your \
+                             reason)",
+                        )
+                        .clicked()
+                    {
+                        submit = Some(Status::Declined);
+                    }
+                    if ui.button("Cancel").on_hover_text("Answer later").clicked() {
+                        close = true;
+                    }
+                });
+            });
+        if close || response.should_close() {
+            self.form = None;
+            return action;
+        }
+        if let Some(status) = submit {
+            let choices: Vec<String> = if form.q.multiple {
+                form.q
+                    .options
+                    .iter()
+                    .zip(&form.chosen)
+                    .filter(|(_, c)| **c)
+                    .map(|(o, _)| o.label.clone())
+                    .collect()
+            } else {
+                form.choice
+                    .map(|i| vec![form.q.options[i].label.clone()])
+                    .unwrap_or_default()
+            };
+            let checked = match status {
+                Status::Answered => form.q.check_answer(&choices, &form.text),
+                _ => Ok(()),
+            };
+            if let Err(e) = checked {
+                form.error = Some(e);
+                return action;
+            }
+            // Re-read: the agent may have withdrawn it meanwhile.
+            let result = question::load(&form.path).and_then(|q| {
+                let mut q = q.ok_or_else(|| anyhow::anyhow!("the question is gone"))?;
+                if q.status != Status::Pending {
+                    anyhow::bail!("the question is already {}", q.status.name());
+                }
+                let choices = if status == Status::Answered {
+                    choices
+                } else {
+                    Vec::new()
+                };
+                q.set_answer(status, choices, &form.text);
+                question::save(&form.path, &mut q)
+            });
+            match result {
+                Ok(()) => {
+                    self.form = None;
+                    self.scan();
+                }
+                Err(e) => form.error = Some(format!("{e:#}")),
+            }
+        }
+        action
+    }
+}

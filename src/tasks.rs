@@ -1,5 +1,5 @@
-//! Review tasks: agent drafts that wait for the reviewer's decision, listed
-//! in the main window so they can be opened, submitted or discarded there.
+//! Tasks in the main window: questions from agents, and agent review drafts
+//! that wait for the reviewer's decision, to be dealt with right there.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -9,6 +9,7 @@ use eframe::egui::{self, Color32, RichText};
 
 use crate::agent::{self, ItemKind, ItemStatus, VerdictKind};
 use crate::model::RepoEntry;
+use crate::question_ui::{QuestionAction, QuestionTasks};
 
 const GREEN: Color32 = Color32::from_rgb(60, 170, 80);
 const ORANGE: Color32 = Color32::from_rgb(230, 140, 40);
@@ -43,6 +44,8 @@ pub enum TaskAction {
     Review(Task),
     /// Open it and go straight to the submit dialog.
     Submit(Task),
+    /// Open a pull request a question is about.
+    OpenPr(RepoEntry, u64),
 }
 
 #[derive(Default)]
@@ -55,6 +58,10 @@ pub struct TaskList {
     expanded: bool,
     /// When each task's pull request was last checked on GitHub.
     checked: HashMap<PathBuf, Instant>,
+    /// Open questions from agents.
+    pub questions: QuestionTasks,
+    /// A new question arrived; the window should ask for attention.
+    attention: bool,
 }
 
 impl TaskList {
@@ -71,6 +78,26 @@ impl TaskList {
             self.scan(monitored);
         }
         ctx.request_repaint_after(SCAN_EVERY);
+    }
+
+    /// Nothing to show.
+    pub fn is_empty(&self) -> bool {
+        self.tasks.is_empty()
+            && self.questions.open.is_empty()
+            && self.error.is_none()
+            && self.questions.error.is_none()
+    }
+
+    /// True once after a new question arrived.
+    pub fn take_attention(&mut self) -> bool {
+        std::mem::take(&mut self.attention)
+    }
+
+    /// The answer dialog of a question, when open.
+    pub fn dialog(&mut self, ctx: &egui::Context) -> Option<TaskAction> {
+        self.questions.dialog(ctx).map(|a| match a {
+            QuestionAction::OpenPr(r, n) => TaskAction::OpenPr(r, n),
+        })
     }
 
     /// Look at the drafts again on the next frame.
@@ -140,10 +167,13 @@ impl TaskList {
             .collect();
         tasks.sort_by(|a, b| b.modified.cmp(&a.modified));
         self.tasks = tasks;
+        if self.questions.scan() {
+            self.attention = true;
+        }
     }
 
     /// The task list; returns what the user asked to do.
-    pub fn show(&mut self, ui: &mut egui::Ui) -> Option<TaskAction> {
+    pub fn show(&mut self, ui: &mut egui::Ui, monitored: &[RepoEntry]) -> Option<TaskAction> {
         let mut action = None;
         let mut discard = None;
         let now = SystemTime::now()
@@ -152,14 +182,23 @@ impl TaskList {
             .unwrap_or(0);
         ui.horizontal(|ui| {
             let arrow = if self.expanded { "▼" } else { "▶" };
-            let title = RichText::new(format!("{arrow} Review tasks ({})", self.tasks.len()))
-                .strong()
-                .color(TEAL);
+            let (nq, nr) = (self.questions.open.len(), self.tasks.len());
+            let plural = |n: usize, one: &str, many: &str| {
+                format!("{n} {}", if n == 1 { one } else { many })
+            };
+            let title = RichText::new(format!(
+                "{arrow} Tasks: {}, {}",
+                plural(nq, "question", "questions"),
+                plural(nr, "review", "reviews")
+            ))
+            .strong()
+            .color(TEAL);
             if ui
                 .add(egui::Label::new(title).sense(egui::Sense::click()))
                 .on_hover_text(
-                    "Reviews an agent prepared with ghvisualize-agent that wait for your \
-                     decision. Nothing is posted until you submit it.",
+                    "Questions agents asked with ghvisualize-agent ask, and reviews they \
+                     prepared that wait for your decision. Nothing is posted until you \
+                     submit it.",
                 )
                 .clicked()
             {
@@ -172,10 +211,24 @@ impl TaskList {
         if let Some(e) = &self.error {
             ui.colored_label(RED, e);
         }
+        let mut dismiss = false;
+        if let Some(e) = &self.questions.error {
+            ui.horizontal(|ui| {
+                ui.colored_label(RED, e);
+                dismiss = ui.small_button("✕").clicked();
+            });
+        }
+        if dismiss {
+            self.questions.error = None;
+        }
+        let questions = &mut self.questions;
         egui::ScrollArea::vertical()
             .id_salt("review-tasks")
-            .max_height(180.0)
+            .max_height(220.0)
             .show(ui, |ui| {
+                if let Some(QuestionAction::OpenPr(r, n)) = questions.rows(ui, monitored) {
+                    action = Some(TaskAction::OpenPr(r, n));
+                }
                 for t in &self.tasks {
                     ui.horizontal(|ui| {
                         if ui

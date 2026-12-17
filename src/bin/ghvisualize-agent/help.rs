@@ -12,11 +12,22 @@ request's diff window shows the draft live), edits it and decides what to
 post.
 
 Usage:
+  ghvisualize-agent ask --body TEXT [--option LABEL]... [options]
+  ghvisualize-agent answer <ID> [--wait]
   ghvisualize-agent repos [options]
   ghvisualize-agent [-C DIR|-R REPO] prs [options]
   ghvisualize-agent [-C DIR|-R REPO] <command> <PR> [arguments] [options]
   ghvisualize-agent help [<command> | all]
   ghvisualize-agent <command> --help
+
+Asking the user (when no chat prompt is available):
+  ask       Ask the user a question in the ghvisualize window: options to
+            choose from and/or a written answer, optionally about a
+            repository, pull request, files and lines. --wait blocks until
+            the user answers.
+  answer    Print a question's answer, or wait for it.
+  questions List open questions (--all: answered ones too).
+  withdraw  Take back a question that is no longer needed.
 
 Finding work:
   repos     List the repositories ghvisualize monitors (with their local
@@ -82,6 +93,144 @@ Output and exit status:
 
 Run `ghvisualize-agent help <command>` for a command's details, or
 `ghvisualize-agent help all` for everything at once.
+";
+
+pub const ASK: &str = "\
+ghvisualize-agent ask: ask the user a question
+
+Usage:
+  ghvisualize-agent [-C DIR|-R REPO] ask --body TEXT
+                    [--option LABEL[::DESCRIPTION]]... [--multiple]
+                    [--text none|optional|required] [--title TEXT]
+                    [--pr N] [--ref PATH[:LINE[-LINE]]]... [--from NAME]
+                    [--wait [--timeout SECONDS]] [--json]
+
+Puts a question in front of the user: it appears as a task in the
+ghvisualize window (which asks for the user's attention), where the user
+picks an option and/or writes an answer, or declines to answer. Use it for
+decisions that need a person when there is no other way to ask, for
+example when running on your own.
+
+The question:
+  --body TEXT         The question in full (Markdown). \"-\" reads it from
+                      standard input; --body-file FILE reads a file. Say
+                      what you need decided, why, and what you will do with
+                      each answer.
+  --title TEXT        A short headline for the task list (default: the
+                      first line of the body).
+  --option LABEL      A choice; repeat for each (two or more). Add a
+                      description after \"::\", e.g.
+                      --option \"Rebase::keeps the history linear\".
+  --multiple          The user may choose several options (default: one).
+  --text WHEN         Whether the user writes text: none, optional (the
+                      default with options) or required (the default, and
+                      the only choice, without options).
+  --from NAME         Who is asking (your name or task), shown to the user.
+
+What it is about (all optional; any of them ties the question to a
+repository: -C/-R, or the current directory's clone):
+  -C DIR / -R REPO    The repository.
+  --pr N              A pull request in it.
+  --ref PATH[:LINE[-LINE]]
+                      A file, a line or a range of lines in the clone (path
+                      from the repository's top); repeat for several. The
+                      app shows the lines from the user's working tree.
+
+Waiting:
+  Without --wait, prints the new question's id (q1, q2, ...) and returns;
+  get the answer later with `ghvisualize-agent answer <ID> --wait`.
+  --wait              Block until the user answers, then print the answer
+                      as `answer` does, with the same exit status.
+  --timeout SECONDS   Stop waiting after this long (exit status 2: still
+                      pending). The question stays open; wait again with
+                      `answer <ID> --wait`. Useful when a single command may
+                      only run for a limited time: loop on `answer --wait
+                      --timeout 500` until the exit status is not 2.
+  --json              Print JSON: {\"id\", \"status\"} without --wait, the
+                      whole question (see `answer --help`) with it.
+
+Examples:
+  ghvisualize-agent ask --from release-bot --title \"Version for the release?\" \\
+      --body \"The changes since 0.3.2 add a new command. Which version?\" \\
+      --option \"0.4.0::new feature, minor bump\" --option \"0.3.3::patch only\" --wait
+  ghvisualize-agent -R owner/repo ask --pr 42 --ref src/net.rs:80-95 \\
+      --body \"Is holding the lock across this await intended?\" --text required
+";
+
+pub const ANSWER: &str = "\
+ghvisualize-agent answer: get the answer to a question
+
+Usage:
+  ghvisualize-agent answer <ID> [--wait [--timeout SECONDS]] [--json]
+
+Prints the question and, once the user has acted, the answer:
+  <ID> [<status>] <title>
+      asked <when> [by <who>]
+      about <repo> [#PR] [references]
+      | <question text>
+      option: <label>[: <description>]
+      chosen: <label>[, <label>...]
+      text:            (\"reason:\" when declined)
+          <the user's text>
+      <status> at <UTC time>
+
+Statuses and exit statuses:
+  answered    0  The user chose and/or wrote an answer.
+  pending     2  No answer yet (without --wait, or when --timeout ran out).
+  declined    3  The user chose not to answer, possibly with a reason:
+                 decide yourself, taking the reason into account.
+  withdrawn   4  The question was withdrawn.
+  An error (no such question, unreadable file) exits with 1.
+
+Options:
+  --wait              Wait until the question is no longer pending.
+  --timeout SECONDS   Stop waiting after this long (exit status 2).
+  --json              Print the question as JSON:
+                      {\"id\", \"title\", \"body\", \"asked_by\",
+                       \"options\": [{\"label\", \"description\"}],
+                       \"multiple\", \"text\": \"none\"|\"optional\"|\"required\",
+                       \"context\": {\"host\", \"owner\", \"name\", \"path\",
+                                   \"pr\", \"refs\": [{\"path\",
+                                   \"start_line\", \"line\"}]},
+                       \"status\", \"answer\": {\"choices\": [labels],
+                                               \"text\", \"at\"},
+                       \"created_at\"}
+                      (absent parts are left out).
+
+Example:
+  ghvisualize-agent answer q3 --wait --timeout 500
+";
+
+pub const QUESTIONS: &str = "\
+ghvisualize-agent questions: list questions
+
+Usage:
+  ghvisualize-agent questions [--all] [--json]
+
+Lists the open questions (or, with --all, every question, answered,
+declined and withdrawn ones too), oldest first, as
+  <ID> [<status>] <title>
+      asked <when> [by <who>]
+      about <repo> [#PR] [references]
+      chosen / text / reason lines once acted on
+--json prints an array of questions as `answer --json` prints one.
+
+Example:
+  ghvisualize-agent questions --all
+";
+
+pub const WITHDRAW: &str = "\
+ghvisualize-agent withdraw: take back a question
+
+Usage:
+  ghvisualize-agent withdraw <ID>...
+
+Marks open questions as withdrawn, so they leave the user's task list:
+for questions that no longer matter (you found the answer, or the work was
+cancelled). Fails for questions that are no longer pending.
+
+Example:
+  ghvisualize-agent withdraw q3
 ";
 
 pub const REPOS: &str = "\
@@ -396,6 +545,9 @@ Where drafts are kept:
   GHVISUALIZE_REVIEWS_DIR overrides the directory. The app reads the same
   files, so it shows changes while the agent works.
 
+Questions are kept in ~/.local/share/ghvisualize/questions/<ID>.json
+  (GHVISUALIZE_QUESTIONS_DIR overrides it).
+
 Cached GitHub data (for repos and prs) is kept next to the drafts, under
   <host>/<owner>/<repo>/cache/.
 
@@ -406,6 +558,10 @@ Requirements:
 /// The help page of a command, if it exists.
 pub fn command(name: &str) -> Option<&'static str> {
     Some(match name {
+        "ask" => ASK,
+        "answer" => ANSWER,
+        "questions" => QUESTIONS,
+        "withdraw" => WITHDRAW,
         "repos" => REPOS,
         "prs" => PRS,
         "show" => SHOW,
@@ -419,8 +575,20 @@ pub fn command(name: &str) -> Option<&'static str> {
     })
 }
 
-pub const COMMANDS: [&str; 9] = [
-    "repos", "prs", "show", "note", "comment", "verdict", "list", "remove", "clear",
+pub const COMMANDS: [&str; 13] = [
+    "ask",
+    "answer",
+    "questions",
+    "withdraw",
+    "repos",
+    "prs",
+    "show",
+    "note",
+    "comment",
+    "verdict",
+    "list",
+    "remove",
+    "clear",
 ];
 
 /// Every page, for `help all`.

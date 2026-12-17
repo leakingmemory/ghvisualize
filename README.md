@@ -139,6 +139,30 @@ after the draft was written, or the PR being merged or closed (each task's
 PR is checked when it appears and every 5 minutes). The draft keeps what
 happened as its outcome, which `ghvisualize-agent list` shows.
 
+### Questions from agents
+
+An agent that runs on its own can ask you to decide something with
+`ghvisualize-agent ask`: options to choose from (one or several), a written
+answer (none, optional or required), and optionally the repository, pull
+request and files and lines it is about:
+
+```sh
+ghvisualize-agent -R owner/repo ask --from release-bot --pr 42 \
+    --ref src/net.rs:80-95 --title "Keep the lock?" \
+    --body "Holding the lock across this await blocks other senders. Keep it?" \
+    --option "Keep::simplest, slower" --option "Split::release before the await" \
+    --wait            # blocks until you answer; exit 0 answered, 3 declined
+```
+
+Open questions are tasks at the top of the main window, and ghvisualize asks
+for your attention when one arrives. **Answer…** shows the question, links
+the pull request and shows the referenced lines from your clone; pick an
+option and/or write an answer, or **Decline** (optionally with a reason) to
+let the agent decide. `ghvisualize-agent answer <id> [--wait]` gives the
+agent the answer; `questions` lists them and `withdraw` takes one back.
+Questions live in `~/.local/share/ghvisualize/questions/`
+(`GHVISUALIZE_QUESTIONS_DIR` overrides it).
+
 In the diff window the draft appears as an "Agent review" panel with the
 recommendation and general notes, and inline: teal agent notes and orange
 staged comments below their lines. Click a staged comment's header line to

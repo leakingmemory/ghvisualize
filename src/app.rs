@@ -414,8 +414,8 @@ impl App {
 
     /// Open a review task: its pull request's diff window, fetching the pull
     /// request first when the window is not open yet.
-    fn open_task(&mut self, task: crate::tasks::Task, submit: bool, ctx: &egui::Context) {
-        let key = diff_key(&task.repo, task.number);
+    fn open_pr(&mut self, repo: RepoEntry, number: u64, submit: bool, ctx: &egui::Context) {
+        let key = diff_key(&repo, number);
         if let Some(w) = self.diff_windows.iter_mut().find(|w| w.key() == key) {
             w.open = true;
             ctx.move_to_top(egui::LayerId::new(
@@ -430,14 +430,14 @@ impl App {
         if !self.opening_tasks.insert(key) {
             return;
         }
-        self.message = Some((format!("Opening #{}…", task.number), false));
+        self.message = Some((format!("Opening #{number}…"), false));
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let result = backend::fetch_pull_request(&task.repo, task.number)
+            let result = backend::fetch_pull_request(&repo, number)
                 .map(|(pr, _)| pr)
-                .map_err(|e| format!("Could not open #{}: {e:#}", task.number));
-            let _ = tx.send(Msg::TaskPullRequest(task.repo, task.number, result, submit));
+                .map_err(|e| format!("Could not open #{number}: {e:#}"));
+            let _ = tx.send(Msg::TaskPullRequest(repo, number, result, submit));
             ctx.request_repaint();
         });
     }
@@ -975,13 +975,22 @@ impl eframe::App for App {
                 ctx.request_repaint();
             });
         }
-        if !self.tasks.tasks.is_empty() || self.tasks.error.is_some() {
+        if self.tasks.take_attention() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+                egui::UserAttentionType::Informational,
+            ));
+        }
+        if let Some(TaskAction::OpenPr(repo, n)) = self.tasks.dialog(ctx) {
+            self.open_pr(repo, n, false, ctx);
+        }
+        if !self.tasks.is_empty() {
             let action = egui::Panel::top("review-tasks")
-                .show(ui, |ui| self.tasks.show(ui))
+                .show(ui, |ui| self.tasks.show(ui, &self.config.repos))
                 .inner;
             match action {
-                Some(TaskAction::Review(t)) => self.open_task(t, false, ctx),
-                Some(TaskAction::Submit(t)) => self.open_task(t, true, ctx),
+                Some(TaskAction::Review(t)) => self.open_pr(t.repo, t.number, false, ctx),
+                Some(TaskAction::Submit(t)) => self.open_pr(t.repo, t.number, true, ctx),
+                Some(TaskAction::OpenPr(repo, n)) => self.open_pr(repo, n, false, ctx),
                 None => {}
             }
         }
