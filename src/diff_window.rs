@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jan-Espen Oversand <sigsegv@radiotube.org>
+
 //! Window showing the diff of one pull request, with its review threads and
 //! the review draft an agent prepared for it.
 

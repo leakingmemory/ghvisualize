@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jan-Espen Oversand <sigsegv@radiotube.org>
+
 //! The `repos` and `prs` commands: the repositories ghvisualize monitors and
 //! their open pull requests, with what is fetched from GitHub cached for a
 //! while so repeated calls are quick.

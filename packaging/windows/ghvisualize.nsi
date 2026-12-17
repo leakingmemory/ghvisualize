@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Jan-Espen Oversand <sigsegv@radiotube.org>
 
 # NSIS installer for ghvisualize on Windows. Built by the GitHub workflow:
 #   makensis -DVERSION=0.1.0 -DSOURCE=<dir with ghvisualize.exe> \

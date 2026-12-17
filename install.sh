@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Jan-Espen Oversand <sigsegv@radiotube.org>
 
 INSTALL_PREFIX=${INSTALL_PREFIX:-""}
 INSTALL=${INSTALL:-"install"}

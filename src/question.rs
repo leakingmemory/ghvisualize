@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jan-Espen Oversand <sigsegv@radiotube.org>
+
 //! Questions an agent asks the user through `ghvisualize-agent ask`, for
 //! decisions when no chat prompt is available (an agent running on its own).
 //! Each question is a JSON file; the ghvisualize app lists open ones as

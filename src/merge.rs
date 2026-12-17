@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jan-Espen Oversand <sigsegv@radiotube.org>
+
 //! Merging pull requests: methods, repository settings and what a pull
 //! request's state allows (merge now, auto-merge, update branch, or nothing).
 

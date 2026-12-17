@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jan-Espen Oversand <sigsegv@radiotube.org>
+
 //! Review drafts: what an agent (through `ghvisualize-agent`) recommends for a
 //! pull request, kept in a local JSON file per pull request until someone
 //! reviews it in the app and decides what to post.

@@ -1,4 +1,7 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Jan-Espen Oversand <sigsegv@radiotube.org>
+
 #
 # Check that the tree is ready to be released as the given version:
 #  - Cargo.toml, Cargo.lock, snap/snapcraft.yaml and flatpak/flatpak.json

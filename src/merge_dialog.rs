@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jan-Espen Oversand <sigsegv@radiotube.org>
+
 //! Confirmation dialog for merging, enabling auto-merge or updating the
 //! branch of a pull request.
 

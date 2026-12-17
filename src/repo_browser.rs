@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jan-Espen Oversand <sigsegv@radiotube.org>
+
 //! Window for browsing the files of a repository's local clone: a folder
 //! tree (or, with a filter, the matching paths) and the selected file with
 //! line numbers. Right-clicking a line asks an agent about it.

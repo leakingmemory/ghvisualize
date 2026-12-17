@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jan-Espen Oversand <sigsegv@radiotube.org>
+
 //! Conversations with agents in the main window: asking a question or giving
 //! a task (Agent → Ask an agent…), progress and replies or reports as tasks,
 //! and the conversation view where the user follows up or dismisses it.

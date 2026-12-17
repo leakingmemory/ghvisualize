@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jan-Espen Oversand <sigsegv@radiotube.org>
+
 //! Unified diff model and parser (the `git diff` format GitHub returns for
 //! `Accept: application/vnd.github.diff`).
 

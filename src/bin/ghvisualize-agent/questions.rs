@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jan-Espen Oversand <sigsegv@radiotube.org>
+
 //! The `ask`, `answer`, `questions` and `withdraw` commands: questions for
 //! the user, answered in the ghvisualize app.
 

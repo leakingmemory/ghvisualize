@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jan-Espen Oversand <sigsegv@radiotube.org>
+
 //! Conversations the user starts with an agent from the ghvisualize window:
 //! a question (the agent replies) or a task (the agent reports when it is
 //! done). Agents find them with `ghvisualize-agent inbox`, take one with

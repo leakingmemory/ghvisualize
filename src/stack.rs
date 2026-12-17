@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jan-Espen Oversand <sigsegv@radiotube.org>
+
 //! Stacked pull requests: a PR whose base branch is the head branch of another
 //! open PR in the same repository ("feature-2 → feature-1 → main").
 

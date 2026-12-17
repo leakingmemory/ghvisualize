@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jan-Espen Oversand <sigsegv@radiotube.org>
+
 //! Tasks in the main window: questions from agents, and agent review drafts
 //! that wait for the reviewer's decision, to be dealt with right there.
 

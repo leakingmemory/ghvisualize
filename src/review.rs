@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jan-Espen Oversand <sigsegv@radiotube.org>
+
 //! Placing review comment threads in a diff, and wrapping comment text into
 //! fixed-width lines for the diff view.
 

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jan-Espen Oversand <sigsegv@radiotube.org>
+
 //! `ghvisualize-agent`: lets an agent (or a person) prepare a pull request
 //! review for ghvisualize. It writes notes, staged line comments and an
 //! overall verdict into a local draft; nothing is posted to GitHub. The

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jan-Espen Oversand <sigsegv@radiotube.org>
+
 //! The `inbox`, `read`, `take`, `release`, `reply` and `done` commands:
 //! conversations (questions and tasks) the user starts from the ghvisualize
 //! window, for agents to answer or carry out.

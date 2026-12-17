@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jan-Espen Oversand <sigsegv@radiotube.org>
+
 use serde::{Deserialize, Serialize};
 
 /// A monitored local clone, as persisted in the config file.

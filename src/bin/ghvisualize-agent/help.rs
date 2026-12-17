@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jan-Espen Oversand <sigsegv@radiotube.org>
+
 //! Help texts. Written for agents that learn the tool from `--help` alone,
 //! so each command's page is complete on its own.
 

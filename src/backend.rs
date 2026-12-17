@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jan-Espen Oversand <sigsegv@radiotube.org>
+
 //! Data collection through the `gh` and `git` command line tools.
 
 use std::path::Path;
@@ -1937,7 +1940,11 @@ mod live {
     fn live_list_files() {
         let dir = std::env::var("REPO_DIR").unwrap();
         let (files, branch) = super::list_files(&dir).unwrap();
-        println!("{} files on {branch}; first: {:?}", files.len(), &files[..files.len().min(5)]);
+        println!(
+            "{} files on {branch}; first: {:?}",
+            files.len(),
+            &files[..files.len().min(5)]
+        );
         assert!(!files.is_empty());
         assert!(files.windows(2).all(|w| w[0] < w[1]));
     }
