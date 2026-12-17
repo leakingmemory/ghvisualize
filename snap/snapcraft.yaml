@@ -1,6 +1,6 @@
 name: ghvisualize
 base: core24
-version: '0.1.0'
+version: '0.2.0'
 license: GPL-3.0-or-later
 title: ghvisualize
 summary: Monitor issues, pull requests and security alerts of GitHub repos
