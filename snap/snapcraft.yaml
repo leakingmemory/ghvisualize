@@ -36,12 +36,37 @@ icon: assets/logo.svg
 grade: stable
 confinement: strict
 
+# No desktop extension: the gnome one pulls the 625 MiB GNOME SDK snap into
+# every build, and its download has hung builds for over an hour. egui
+# draws everything itself and needs no GTK; the snap stages the few
+# windowing libraries it loads and takes GPU drivers from the gpu-2404
+# content snap (mesa-2404 by default).
+plugs:
+  gpu-2404:
+    interface: content
+    target: $SNAP/gpu-2404
+    default-provider: mesa-2404
+
+layout:
+  /usr/share/libdrm:
+    bind: $SNAP/gpu-2404/libdrm
+  /usr/share/drirc.d:
+    symlink: $SNAP/gpu-2404/drirc.d
+  /usr/share/X11/XErrorDB:
+    symlink: $SNAP/gpu-2404/X11/XErrorDB
+
 apps:
   ghvisualize:
     command: bin/ghvisualize
+    command-chain:
+      - bin/gpu-2404-wrapper
+      - bin/ghvisualize-launch
     desktop: usr/share/applications/ghvisualize.desktop
-    extensions: [gnome]
     plugs:
+      - desktop
+      - wayland
+      - x11
+      - opengl
       - home
       - removable-media
       - network
@@ -67,17 +92,6 @@ parts:
     plugin: rust
     source: .
     rust-channel: stable
-    build-snaps:
-      - rustup
-    # The gnome extension puts the GNOME SDK first on PATH and its libraries on
-    # LD_LIBRARY_PATH for every part, which makes the rust plugin's
-    # "rustup dump-testament" check fail ("'rustup' not found"). This part is
-    # pure Rust and needs nothing from the SDK at build time (the desktop
-    # libraries are loaded at run time), so find rustup first and drop the
-    # SDK libraries. Part entries are applied after the extension's.
-    build-environment:
-      - PATH: /snap/bin:$PATH
-      - LD_LIBRARY_PATH: ''
     override-build: |
       craftctl default
       install -Dm644 ghvisualize.desktop \
@@ -87,3 +101,36 @@ parts:
     stage-packages:
       - gh
       - git
+      # Loaded at run time by winit (windowing) and wgpu (graphics).
+      - libwayland-client0
+      - libwayland-cursor0
+      - libwayland-egl1
+      - libxkbcommon0
+      - libxkbcommon-x11-0
+      - libx11-6
+      - libx11-xcb1
+      - libxcb1
+      - libxcursor1
+      - libxi6
+      - libxrandr2
+      - libegl1
+      - libgl1
+      - libvulkan1
+
+  launcher:
+    plugin: dump
+    source: snap/local
+    organize:
+      ghvisualize-launch: bin/ghvisualize-launch
+
+  gpu-2404:
+    after: [ghvisualize]
+    source: https://github.com/canonical/gpu-snap.git
+    source-commit: 52c1733ab076bc42d72555ac593a662aa22fc76b
+    plugin: dump
+    # Drop staged libraries that mesa-2404 provides.
+    override-prime: |
+      craftctl default
+      ${CRAFT_PART_SRC}/bin/gpu-2404-cleanup mesa-2404
+    prime:
+      - bin/gpu-2404-wrapper

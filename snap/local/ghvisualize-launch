@@ -1,0 +1,13 @@
+#!/bin/sh
+# Without a desktop extension nothing links the Wayland socket into the
+# snap's private $XDG_RUNTIME_DIR (/run/user/<uid>/snap.<name>), so point
+# WAYLAND_DISPLAY at the real socket. libwayland takes absolute paths.
+mkdir -p -m 700 "$XDG_RUNTIME_DIR" 2>/dev/null
+case "$WAYLAND_DISPLAY" in
+  '' | /*) ;;
+  *)
+    real="${XDG_RUNTIME_DIR%/snap.$SNAP_INSTANCE_NAME}/$WAYLAND_DISPLAY"
+    [ -S "$real" ] && export WAYLAND_DISPLAY="$real"
+    ;;
+esac
+exec "$@"

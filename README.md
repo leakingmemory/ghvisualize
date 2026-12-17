@@ -139,6 +139,10 @@ instead of using the host's, and keeps its own `gh` login: run the bundled
 the token goes into your keyring, otherwise into the snap's own home. Until
 you sign in, the GitHub columns show `n/a`, with the reason on hover.
 
+The snap uses no desktop extension (egui needs no GTK): it bundles the few
+windowing libraries it loads and takes GPU drivers from the `mesa-2404`
+snap, which snapd installs with it through the `gpu-2404` interface.
+
 The snap cannot read `~/.config/gh` or your ssh keys (the Snap Store holds
 snaps that ask for that for manual review), so `git fetch` runs over HTTPS
 with the `gh` login, also for clones whose remote uses ssh.
