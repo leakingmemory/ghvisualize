@@ -265,15 +265,19 @@ fn report(id: &str, wait: bool, limit: Option<Duration>, json: bool) -> Result<(
 
 fn withdraw(id: &str) -> Result<()> {
     let path = question::question_path(id).map_err(|e| usage(format!("{e:#}")))?;
-    let mut q = question::load(&path)?.ok_or_else(|| anyhow!("there is no question {id}"))?;
-    if q.status != Status::Pending {
-        return Err(anyhow!(
-            "{id} is already {}; nothing to withdraw",
-            q.status.name()
-        ));
+    if !path.exists() {
+        return Err(anyhow!("there is no question {id}"));
     }
-    q.status = Status::Withdrawn;
-    question::save(&path, &mut q)?;
+    question::update(&path, |q| {
+        if q.status != Status::Pending {
+            return Err(anyhow!(
+                "{id} is already {}; nothing to withdraw",
+                q.status.name()
+            ));
+        }
+        q.status = Status::Withdrawn;
+        Ok(())
+    })?;
     println!("Withdrew {id}.");
     Ok(())
 }

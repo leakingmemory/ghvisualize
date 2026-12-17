@@ -238,6 +238,17 @@ pub fn save(path: &Path, q: &mut Question) -> Result<()> {
     write_atomic(path, serde_json::to_string_pretty(q)?.as_bytes())
 }
 
+/// Load, change and save a question under its lock, so the app answering
+/// and an agent withdrawing at the same time cannot overwrite each other.
+pub fn update<T>(path: &Path, f: impl FnOnce(&mut Question) -> Result<T>) -> Result<T> {
+    crate::agent::with_lock(path, || {
+        let mut q = load(path)?.with_context(|| format!("{} does not exist", path.display()))?;
+        let out = f(&mut q)?;
+        save(path, &mut q)?;
+        Ok(out)
+    })
+}
+
 /// Store a new question under the next free id and return the id.
 pub fn create(mut q: Question) -> Result<String> {
     let dir = questions_dir().context("no data directory for questions")?;

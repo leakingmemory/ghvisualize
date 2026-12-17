@@ -21,7 +21,8 @@ mod info;
 mod questions;
 
 /// Flags (options without a value) the tool knows.
-const FLAGS: [&str; 8] = [
+const FLAGS: [&str; 9] = [
+    "--failed",
     "--json",
     "--refresh",
     "--no-counts",
@@ -310,7 +311,7 @@ fn run(raw: Vec<String>) -> Result<()> {
     if ["ask", "answer", "questions", "withdraw"].contains(&cmd) {
         return questions::run(cmd, rest, &args).map_err(with_hint);
     }
-    if ["inbox", "read", "reply"].contains(&cmd) {
+    if ["inbox", "read", "take", "release", "reply", "done"].contains(&cmd) {
         return conversations::run(cmd, rest, &args).map_err(with_hint);
     }
     let number: u64 = rest

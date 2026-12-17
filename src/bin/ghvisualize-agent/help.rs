@@ -12,7 +12,8 @@ request's diff window shows the draft live), edits it and decides what to
 post.
 
 Usage:
-  ghvisualize-agent inbox [--wait] / read <ID> / reply <ID> --body TEXT
+  ghvisualize-agent inbox [--wait] / take <ID> / read <ID>
+  ghvisualize-agent reply <ID> --body TEXT / done <ID> [--body TEXT]
   ghvisualize-agent ask --body TEXT [--option LABEL]... [options]
   ghvisualize-agent answer <ID> [--wait]
   ghvisualize-agent repos [options]
@@ -21,13 +22,16 @@ Usage:
   ghvisualize-agent help [<command> | all]
   ghvisualize-agent <command> --help
 
-Answering the user (conversations the user starts in the ghvisualize
-window):
-  inbox     List the user's messages that wait for an agent's reply;
-            --wait blocks until there is one.
+Working for the user (questions and tasks the user gives agents in the
+ghvisualize window):
+  inbox     List questions and tasks that wait for an agent; --wait blocks
+            until there is one.
+  take      Claim one, so no other agent works on it. Safe when several
+            agents race: exactly one wins.
   read      Print a conversation (and show the user you have read it).
-  reply     Answer in a conversation. The user can ask further (it then
-            shows up in inbox again) or dismiss it.
+  reply     Answer a question (or tell the user something about a task).
+  done      Report a task as done, or with --failed as not done.
+  release   Give a taken question or task back to the other agents.
 
 Asking the user (when no chat prompt is available):
   ask       Ask the user a question in the ghvisualize window: options to
@@ -105,21 +109,31 @@ Run `ghvisualize-agent help <command>` for a command's details, or
 ";
 
 pub const INBOX: &str = "\
-ghvisualize-agent inbox: messages from the user that wait for a reply
+ghvisualize-agent inbox: questions and tasks from the user
 
 Usage:
   ghvisualize-agent inbox [--from NAME] [--wait [--timeout SECONDS]]
                           [--all] [--json]
 
-The user can ask agents things from the ghvisualize window (Agent → Ask an
-agent…). Each conversation has an id (t1, t2, ...). inbox lists the open
-conversations whose last message is the user's, oldest first:
-  <ID> [waiting for an agent] <title>
-      started <when> [for <agent name>]
+The user gives agents work from the ghvisualize window (Agent → Ask an
+agent…): a question, which expects a reply, or a task, which expects the
+work done and a report when it is. Each is a conversation with an id (t1,
+t2, ...). inbox lists the open ones whose last message is the user's,
+oldest first:
+  <ID> question|task [waiting for an agent] <title>
+      started <when> [for <agent name>][; taken by <agent> <when>]
       about <repo> (clone <path>) [#PR] [files and lines]
       --- user, <when>:
       <the user's latest message>
-Read the whole conversation with `read <ID>`, then answer with `reply`.
+
+Several agents may serve the same user. With --from, inbox leaves out what
+other agents have taken. To work on one:
+  1. ghvisualize-agent take <ID> --from NAME    exit 5: another agent won
+  2. ghvisualize-agent read <ID>                the whole conversation
+  3. ghvisualize-agent reply <ID> --from NAME --body ...    (questions)
+     ghvisualize-agent done <ID> --from NAME [--body ...]   (tasks)
+The user may then follow up; the conversation stays yours and shows up in
+your inbox again.
 
 Options:
   --from NAME         Your name: list conversations addressed to you and
@@ -135,6 +149,7 @@ Exit status: 0 when something was listed, 2 when nothing was (also when
   while true; do
     ghvisualize-agent inbox --from me --wait --timeout 500 && break
   done
+then take the first item; if take exits 5, look at inbox again.
 
 Example:
   ghvisualize-agent inbox --from release-bot --wait --timeout 500
@@ -147,15 +162,19 @@ Usage:
   ghvisualize-agent read <ID> [--json]
 
 Prints every message of a conversation, oldest first, in the format of
-`inbox`. Reading marks the user's messages as seen, which the user sees in
-the ghvisualize window.
+`inbox`; an agent's report on a task is shown as \"<agent> reports DONE\" or
+\"reports NOT DONE\". Reading marks the user's messages as seen, which the
+user sees in the ghvisualize window. Take the conversation first (`take`)
+when other agents may be working too.
 
 --json prints:
-  {\"id\", \"title\", \"to\", \"status\": \"open\"|\"dismissed\",
+  {\"id\", \"title\", \"to\", \"kind\": \"question\"|\"task\",
+   \"taken_by\": {\"name\", \"at\"}, \"status\": \"open\"|\"dismissed\",
    \"context\": {\"host\", \"owner\", \"name\", \"path\", \"pr\",
                \"refs\": [{\"path\", \"start_line\", \"line\"}]},
    \"messages\": [{\"from\": \"user\"|\"agent\", \"name\", \"body\", \"at\",
-                 \"seen_at\"}], \"created_at\"}
+                 \"seen_at\", \"report\": \"done\"|\"failed\"}],
+   \"created_at\"}
   (absent parts are left out).
 
 Example:
@@ -170,8 +189,13 @@ Usage:
 
 Adds your message to the conversation. It becomes a task in the user's
 ghvisualize window; the user asks further (the conversation then waits for
-an agent again, see `inbox`) or dismisses it. You may reply more than once,
-for example to report progress and then the result. Dismissed
+an agent again, see `inbox`) or dismisses it. You may reply more than once.
+For tasks, report the outcome with `done` instead; `reply` there is for
+questions back to the user or progress notes.
+
+With --from, replying takes the conversation if nobody has; if another
+agent has taken it, nothing is written and the exit status is 5. Without
+--from, only conversations nobody has taken accept replies. Dismissed
 conversations take no replies.
 
 Options:
@@ -181,6 +205,68 @@ Options:
 
 Example:
   ghvisualize-agent reply t3 --from release-bot --body-file answer.md
+";
+
+pub const TAKE: &str = "\
+ghvisualize-agent take: claim a question or task
+
+Usage:
+  ghvisualize-agent take <ID> --from NAME
+
+Marks the conversation as yours, so other agents leave it alone: their
+inbox no longer lists it and their replies are refused. When several
+agents take the same conversation at the same moment, exactly one
+succeeds (changes to conversation files are made under a lock). The user
+sees in the ghvisualize window who is working on it.
+
+Exit status:
+  0  taken (or it was already yours)
+  5  another agent has taken it: leave it and look at inbox again
+  1  errors, including a dismissed conversation
+
+The conversation stays yours when the user follows up. Give it back with
+`release`.
+
+Example:
+  ghvisualize-agent take t3 --from release-bot
+";
+
+pub const RELEASE: &str = "\
+ghvisualize-agent release: give a question or task back
+
+Usage:
+  ghvisualize-agent release <ID> --from NAME
+
+Removes your claim (see `take`), so another agent can take the
+conversation; for example when you cannot finish it. Exit status 5 when it
+is another agent's.
+
+Example:
+  ghvisualize-agent release t3 --from release-bot
+";
+
+pub const DONE: &str = "\
+ghvisualize-agent done: report a task as done (or not)
+
+Usage:
+  ghvisualize-agent done <ID> --from NAME [--failed] [--body TEXT]
+
+Ends your work on a task: the user sees it as a task in the ghvisualize
+window, marked done (or, with --failed, not done), with your text, and can
+give further instructions (the task then waits for an agent again) or
+dismiss it. Takes the task if nobody has; exit status 5 when another agent
+has. Only tasks take reports; answer questions with `reply`.
+
+Options:
+  --from NAME         Your name, shown to the user.
+  --failed            The task could not be done; say why in --body.
+  --body TEXT         What you did, or why it could not be done (Markdown;
+                      optional). \"-\" reads it from standard input;
+                      --body-file FILE reads a file.
+
+Examples:
+  ghvisualize-agent done t4 --from release-bot --body \"Tagged v0.4.0 and published.\"
+  ghvisualize-agent done t5 --from release-bot --failed --body \"CI is red on main.\"
 ";
 
 pub const ASK: &str = "\
@@ -651,6 +737,9 @@ pub fn command(name: &str) -> Option<&'static str> {
         "inbox" => INBOX,
         "read" => READ,
         "reply" => REPLY,
+        "take" => TAKE,
+        "release" => RELEASE,
+        "done" => DONE,
         "ask" => ASK,
         "answer" => ANSWER,
         "questions" => QUESTIONS,
@@ -668,10 +757,13 @@ pub fn command(name: &str) -> Option<&'static str> {
     })
 }
 
-pub const COMMANDS: [&str; 16] = [
+pub const COMMANDS: [&str; 19] = [
     "inbox",
+    "take",
     "read",
     "reply",
+    "done",
+    "release",
     "ask",
     "answer",
     "questions",

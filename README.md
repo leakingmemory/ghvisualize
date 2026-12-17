@@ -163,24 +163,30 @@ agent the answer; `questions` lists them and `withdraw` takes one back.
 Questions live in `~/.local/share/ghvisualize/questions/`
 (`GHVISUALIZE_QUESTIONS_DIR` overrides it).
 
-### Asking an agent
+### Asking an agent, giving it a task
 
-The other way round, **Agent → Ask an agent…** sends a question or request
-to an agent: optionally addressed to one agent by name, and optionally about
-a repository, pull request and files and lines. An agent serving
-ghvisualize waits for such messages and answers them:
+The other way round, **Agent → Ask an agent…** either asks a question
+(the agent replies) or gives a task (the agent does the work and reports
+when it is done; the dialog closes and you carry on). Either can be
+addressed to one agent by name and be about a repository, pull request and
+files and lines. Agents serving ghvisualize pick them up; several can work
+side by side, since `take` lets exactly one of them claim each item:
 
 ```sh
-ghvisualize-agent inbox --from my-agent --wait --timeout 500   # exit 0: something to answer
+ghvisualize-agent inbox --from my-agent --wait --timeout 500   # exit 0: something to do
+ghvisualize-agent take t1 --from my-agent                       # exit 5: another agent has it
 ghvisualize-agent read t1                                       # whole conversation; marks it seen
-ghvisualize-agent reply t1 --from my-agent --body "…"
+ghvisualize-agent reply t1 --from my-agent --body "…"           # questions
+ghvisualize-agent done t1 --from my-agent --body "…"            # tasks; --failed if it could not be done
 ```
 
-Conversations waiting for an agent are listed with the tasks (greyed, with
-"seen by an agent" once read); a reply turns the conversation into a task,
-and ghvisualize asks for your attention. **Read reply** shows the whole
-conversation, where you ask further (it goes back to the agents' inbox) or
-**Dismiss** it. Conversations live in
+The task list shows conversations waiting for an agent greyed out: queued,
+seen, or "<agent> is working on it". A reply or report turns one into a
+task for you, and ghvisualize asks for your attention. **Read reply** /
+**Read report** shows the whole conversation, where you ask further or add
+instructions (it goes back to the same agent) or **Dismiss** it. Changes to
+conversation and question files, by the app or by agents, are made under a
+per-file lock, so simultaneous updates are never lost. Conversations live in
 `~/.local/share/ghvisualize/conversations/` (`GHVISUALIZE_CONVERSATIONS_DIR`
 overrides it).
 

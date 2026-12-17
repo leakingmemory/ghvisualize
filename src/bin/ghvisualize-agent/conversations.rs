@@ -1,17 +1,22 @@
-//! The `inbox`, `read` and `reply` commands: conversations the user starts
-//! from the ghvisualize window, for agents to answer.
+//! The `inbox`, `read`, `take`, `release`, `reply` and `done` commands:
+//! conversations (questions and tasks) the user starts from the ghvisualize
+//! window, for agents to answer or carry out.
 
 use std::fmt::Write as _;
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
-use ghvisualize::conversation::{self, Author, ConvStatus, Conversation};
+use ghvisualize::conversation::{
+    self, Author, ConvKind, ConvStatus, Conversation, Refusal, Report,
+};
 use ghvisualize::model::parse_utc_timestamp;
 
 use super::{Args, UsageError, info, set_exit_status};
 
 /// `inbox` found nothing (also when --wait timed out).
 const EXIT_EMPTY: u8 = 2;
+/// Another agent has taken the conversation.
+const EXIT_TAKEN: u8 = 5;
 
 fn usage(msg: impl Into<String>) -> anyhow::Error {
     anyhow::Error::new(UsageError(msg.into()))
@@ -41,7 +46,41 @@ pub fn run(cmd: &str, rest: &[String], args: &Args) -> Result<()> {
             let Some(body) = args.body()? else {
                 return Err(usage("the reply goes in --body (or --body-file)"));
             };
-            reply(id, &body, args.get("--from").unwrap_or(""))
+            reply(id, &body, args.get("--from").unwrap_or("").trim(), None)
+        }
+        "done" => {
+            args.only(&["--body", "--body-file", "--from", "--failed"])?;
+            let [id] = rest else {
+                return Err(usage("done needs one task id, such as t3"));
+            };
+            let body = args.body()?.unwrap_or_default();
+            let report = if args.flag("--failed") {
+                Report::Failed
+            } else {
+                Report::Done
+            };
+            reply(
+                id,
+                &body,
+                args.get("--from").unwrap_or("").trim(),
+                Some(report),
+            )
+        }
+        "take" | "release" => {
+            args.only(&["--from"])?;
+            let [id] = rest else {
+                return Err(usage(format!(
+                    "{cmd} needs one conversation id, such as t3"
+                )));
+            };
+            let Some(name) = args.get("--from").map(str::trim).filter(|n| !n.is_empty()) else {
+                return Err(usage(format!("{cmd} needs your name in --from")));
+            };
+            if cmd == "take" {
+                take(id, name)
+            } else {
+                release(id, name)
+            }
         }
         _ => unreachable!(),
     }
@@ -71,7 +110,13 @@ fn inbox(args: &Args) -> Result<()> {
         let found: Vec<Conversation> = conversation::list()
             .into_iter()
             .map(|(_, c)| c)
-            .filter(|c| c.is_for(agent) && (all || c.waiting_for_agent()))
+            .filter(|c| {
+                c.is_for(agent)
+                    && (all
+                        || (c.waiting_for_agent()
+                            // Those another agent took are not for this one.
+                            && agent.is_none_or(|a| c.check_agent(a).is_ok())))
+            })
             .collect();
         let timed_out = limit.is_some_and(|l| started.elapsed() >= l);
         if !found.is_empty() || !wait || timed_out {
@@ -100,15 +145,39 @@ fn inbox(args: &Args) -> Result<()> {
     Ok(())
 }
 
-fn read(id: &str, json: bool) -> Result<()> {
-    let path = conversation::conversation_path(id).map_err(|e| usage(format!("{e:#}")))?;
-    let mut c = conversation::load(&path)?.ok_or_else(|| {
-        anyhow!("there is no conversation {id} (`ghvisualize-agent inbox --all` lists them)")
-    })?;
-    // The user sees that an agent has read the message.
-    if c.status == ConvStatus::Open && c.mark_seen() {
-        conversation::save(&path, &mut c)?;
+fn path_of(id: &str) -> Result<std::path::PathBuf> {
+    conversation::conversation_path(id).map_err(|e| usage(format!("{e:#}")))
+}
+
+fn missing(id: &str) -> anyhow::Error {
+    anyhow!("there is no conversation {id} (`ghvisualize-agent inbox --all` lists them)")
+}
+
+/// Turn a refusal into its exit status and message; other errors pass.
+fn refused(id: &str, e: anyhow::Error) -> Result<()> {
+    match e.downcast_ref::<Refusal>() {
+        Some(r @ Refusal::TakenBy(_)) => {
+            set_exit_status(EXIT_TAKEN);
+            println!("{id}: {r}; leave it to them.");
+            Ok(())
+        }
+        Some(r) => Err(anyhow!("{id}: {r}")),
+        None => Err(e),
     }
+}
+
+fn read(id: &str, json: bool) -> Result<()> {
+    let path = path_of(id)?;
+    if !path.exists() {
+        return Err(missing(id));
+    }
+    // The user sees that an agent has read the message.
+    let c = conversation::update(&path, |c| {
+        if c.status == ConvStatus::Open {
+            c.mark_seen();
+        }
+        Ok(c.clone())
+    })?;
     if json {
         println!("{}", serde_json::to_string_pretty(&c)?);
     } else {
@@ -117,17 +186,76 @@ fn read(id: &str, json: bool) -> Result<()> {
     Ok(())
 }
 
-fn reply(id: &str, body: &str, from: &str) -> Result<()> {
-    let path = conversation::conversation_path(id).map_err(|e| usage(format!("{e:#}")))?;
-    let mut c =
-        conversation::load(&path)?.ok_or_else(|| anyhow!("there is no conversation {id}"))?;
-    if c.status == ConvStatus::Dismissed {
-        return Err(anyhow!("the user dismissed {id}; it takes no more replies"));
+fn take(id: &str, name: &str) -> Result<()> {
+    let path = path_of(id)?;
+    if !path.exists() {
+        return Err(missing(id));
     }
-    c.mark_seen();
-    c.add(Author::Agent, from, body);
-    conversation::save(&path, &mut c)?;
-    println!("Replied in {id}. The user sees it as a task in the ghvisualize window.");
+    match conversation::update(&path, |c| c.take(name).map_err(anyhow::Error::new)) {
+        Ok(true) => println!("Took {id}. Reply or report with --from {name}."),
+        Ok(false) => println!("{id} was already yours."),
+        Err(e) => return refused(id, e),
+    }
+    Ok(())
+}
+
+fn release(id: &str, name: &str) -> Result<()> {
+    let path = path_of(id)?;
+    if !path.exists() {
+        return Err(missing(id));
+    }
+    let r = conversation::update(&path, |c| {
+        c.check_agent(name).map_err(anyhow::Error::new)?;
+        Ok(c.taken_by.take().is_some())
+    });
+    match r {
+        Ok(true) => println!("Released {id}; other agents can take it."),
+        Ok(false) => println!("{id} was not taken."),
+        Err(e) => return refused(id, e),
+    }
+    Ok(())
+}
+
+/// Reply, or report on a task (`report`), taking the conversation for `from`
+/// when nobody has.
+fn reply(id: &str, body: &str, from: &str, report: Option<Report>) -> Result<()> {
+    let path = path_of(id)?;
+    if !path.exists() {
+        return Err(missing(id));
+    }
+    let r = conversation::update(&path, |c| {
+        if report.is_some() && c.kind != ConvKind::Task {
+            return Err(usage(format!(
+                "{id} is a question, not a task; answer it with `reply`"
+            )));
+        }
+        if from.is_empty() {
+            if let Some(t) = &c.taken_by {
+                return Err(usage(format!(
+                    "{} has taken {id}; give your name in --from",
+                    t.name
+                )));
+            }
+            if c.status == ConvStatus::Dismissed {
+                return Err(anyhow::Error::new(Refusal::Dismissed));
+            }
+        } else {
+            c.take(from).map_err(anyhow::Error::new)?;
+        }
+        c.mark_seen();
+        c.add(Author::Agent, from, body);
+        c.messages.last_mut().expect("just added").report = report;
+        Ok(())
+    });
+    if let Err(e) = r {
+        return refused(id, e);
+    }
+    match report {
+        Some(Report::Done) => println!("Reported {id} as done."),
+        Some(Report::Failed) => println!("Reported {id} as not done."),
+        None => println!("Replied in {id}."),
+    }
+    println!("The user sees it as a task in the ghvisualize window.");
     Ok(())
 }
 
@@ -138,15 +266,24 @@ fn ago(at: &str) -> String {
 /// A conversation as text: every message with `full`, else the last one.
 fn describe(c: &Conversation, full: bool) -> String {
     let mut out = String::new();
-    let state = match (c.status, c.waiting_for_agent()) {
-        (ConvStatus::Dismissed, _) => "dismissed",
-        (_, true) => "waiting for an agent",
+    let state = match (c.status, c.waiting_for_agent(), c.report()) {
+        (ConvStatus::Dismissed, _, _) => "dismissed",
+        (_, true, _) => "waiting for an agent",
+        (_, _, Some(Report::Done)) => "done, waiting for the user",
+        (_, _, Some(Report::Failed)) => "not done, waiting for the user",
         _ => "waiting for the user",
     };
-    let _ = writeln!(out, "{} [{state}] {}", c.id, c.title);
+    let kind = match c.kind {
+        ConvKind::Question => "question",
+        ConvKind::Task => "task",
+    };
+    let _ = writeln!(out, "{} {kind} [{state}] {}", c.id, c.title);
     let mut meta = format!("    started {}", ago(&c.created_at));
     if !c.to.is_empty() {
         let _ = write!(meta, " for {}", c.to);
+    }
+    if let Some(t) = &c.taken_by {
+        let _ = write!(meta, "; taken by {} {}", t.name, ago(&t.at));
     }
     let _ = writeln!(out, "{meta}");
     if let Some(ctx) = &c.context {
@@ -172,6 +309,11 @@ fn describe(c: &Conversation, full: bool) -> String {
             Author::User => "user".to_string(),
             Author::Agent if m.name.is_empty() => "agent".to_string(),
             Author::Agent => format!("agent {}", m.name),
+        };
+        let who = match m.report {
+            Some(Report::Done) => format!("{who} reports DONE"),
+            Some(Report::Failed) => format!("{who} reports NOT DONE"),
+            None => who,
         };
         let _ = writeln!(out, "    --- {who}, {}:", ago(&m.at));
         for l in m.body.lines() {

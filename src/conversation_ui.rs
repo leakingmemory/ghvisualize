@@ -1,6 +1,6 @@
-//! Conversations with agents in the main window: starting one (Agent → Ask
-//! an agent…), replies as tasks, and the conversation view where the user
-//! asks further or dismisses it.
+//! Conversations with agents in the main window: asking a question or giving
+//! a task (Agent → Ask an agent…), progress and replies or reports as tasks,
+//! and the conversation view where the user follows up or dismisses it.
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -8,7 +8,7 @@ use std::time::SystemTime;
 
 use eframe::egui::{self, Color32, RichText};
 
-use crate::conversation::{self, Author, ConvStatus, Conversation};
+use crate::conversation::{self, Author, ConvKind, ConvStatus, Conversation, Report};
 use crate::model::RepoEntry;
 use crate::question::{FileRef, QuestionContext};
 
@@ -21,6 +21,7 @@ pub enum ConversationAction {
 }
 
 struct Compose {
+    kind: ConvKind,
     title: String,
     to: String,
     message: String,
@@ -88,6 +89,7 @@ impl ConversationTasks {
 
     pub fn start(&mut self) {
         self.compose = Some(Compose {
+            kind: ConvKind::Question,
             title: String::new(),
             to: String::new(),
             message: String::new(),
@@ -108,12 +110,9 @@ impl ConversationTasks {
     }
 
     fn dismiss(&mut self, path: &PathBuf) {
-        let r = conversation::load(path).and_then(|c| match c {
-            Some(mut c) => {
-                c.status = ConvStatus::Dismissed;
-                conversation::save(path, &mut c)
-            }
-            None => Ok(()),
+        let r = conversation::update(path, |c| {
+            c.status = ConvStatus::Dismissed;
+            Ok(())
         });
         if let Err(e) = r {
             self.error = Some(format!("{e:#}"));
@@ -132,10 +131,10 @@ impl ConversationTasks {
         for (path, c) in order {
             let Some(last) = c.last() else { continue };
             ui.horizontal(|ui| {
-                let label = if c.waiting_for_user() {
-                    "Read reply"
-                } else {
-                    "Open"
+                let label = match (c.waiting_for_user(), c.report()) {
+                    (true, Some(_)) => "Read report",
+                    (true, None) => "Read reply",
+                    _ => "Open",
                 };
                 if ui.button(label).clicked() {
                     open = Some((path.clone(), c.id.clone()));
@@ -147,24 +146,50 @@ impl ConversationTasks {
                 {
                     dismiss = Some(path.clone());
                 }
-                ui.label(RichText::new(format!("💬 {}", c.id)).strong().color(BLUE));
+                let icon = match c.kind {
+                    ConvKind::Question => "💬",
+                    ConvKind::Task => "🛠",
+                };
+                ui.label(
+                    RichText::new(format!("{icon} {}", c.id))
+                        .strong()
+                        .color(BLUE),
+                );
                 ui.label(RichText::new(&c.title).strong());
+                let since = |t: &str| crate::pr_dialog::since(t, now);
                 if c.waiting_for_user() {
                     let who = if last.name.is_empty() {
-                        "agent".to_string()
+                        "an agent".to_string()
                     } else {
                         last.name.clone()
                     };
-                    ui.colored_label(
-                        GREEN,
-                        format!("{who} replied {}", crate::pr_dialog::since(&last.at, now)),
-                    );
-                } else {
-                    let seen = match &last.seen_at {
-                        Some(t) => format!("seen by an agent {}", crate::pr_dialog::since(t, now)),
-                        None => "not picked up yet".to_string(),
+                    match c.report() {
+                        Some(Report::Done) => {
+                            ui.colored_label(GREEN, format!("✔ done by {who} {}", since(&last.at)))
+                        }
+                        Some(Report::Failed) => ui.colored_label(
+                            RED,
+                            format!("✘ {who} could not do it ({})", since(&last.at)),
+                        ),
+                        None => {
+                            ui.colored_label(GREEN, format!("{who} replied {}", since(&last.at)))
+                        }
                     };
-                    ui.weak(format!("waiting for an agent · {seen}"));
+                } else {
+                    let state = match (&c.taken_by, c.kind, &last.seen_at) {
+                        (Some(t), ConvKind::Task, _) => {
+                            format!("{} is working on it (took it {})", t.name, since(&t.at))
+                        }
+                        (Some(t), ConvKind::Question, _) => {
+                            format!("{} is on it (took it {})", t.name, since(&t.at))
+                        }
+                        (None, _, Some(seen)) => format!("seen by an agent {}", since(seen)),
+                        (None, ConvKind::Task, None) => "queued; no agent has taken it yet".into(),
+                        (None, ConvKind::Question, None) => {
+                            "waiting for an agent; not picked up yet".into()
+                        }
+                    };
+                    ui.weak(state);
                 }
                 if !c.to.is_empty() {
                     ui.weak(format!("for {}", c.to));
@@ -198,14 +223,32 @@ impl ConversationTasks {
         let response = egui::Modal::new(egui::Id::unique("ask-agent")).show(ctx, |ui| {
             ui.set_width(620.0);
             ui.heading("Ask an agent");
-            ui.weak(
-                "An agent serving ghvisualize picks this up with `ghvisualize-agent inbox` and \
-                 replies here; the reply becomes a task.",
-            );
+            ui.horizontal(|ui| {
+                ui.radio_value(&mut f.kind, ConvKind::Question, "Ask a question")
+                    .on_hover_text("The agent replies; the reply becomes a task for you");
+                ui.radio_value(&mut f.kind, ConvKind::Task, "Give a task")
+                    .on_hover_text(
+                        "The agent does the work and reports when it is done; you can carry on \
+                         meanwhile",
+                    );
+            });
+            ui.weak(match f.kind {
+                ConvKind::Question => {
+                    "An agent serving ghvisualize picks this up with `ghvisualize-agent inbox` \
+                     and replies; the reply becomes a task."
+                }
+                ConvKind::Task => {
+                    "An agent takes the task and works on it; the task list shows who. Its \
+                     report (done or not, with a text) becomes a task for you."
+                }
+            });
             ui.add_space(6.0);
             ui.add(
                 egui::TextEdit::multiline(&mut f.message)
-                    .hint_text("Your question or request")
+                    .hint_text(match f.kind {
+                        ConvKind::Question => "Your question",
+                        ConvKind::Task => "What should the agent do?",
+                    })
                     .desired_rows(5)
                     .desired_width(f32::INFINITY),
             );
@@ -265,7 +308,11 @@ impl ConversationTasks {
             }
             ui.separator();
             ui.horizontal(|ui| {
-                send = ui.button("Send").clicked();
+                let label = match f.kind {
+                    ConvKind::Question => "Send",
+                    ConvKind::Task => "Give task",
+                };
+                send = ui.button(label).clicked();
                 close = ui.button("Cancel").clicked();
             });
         });
@@ -306,15 +353,21 @@ impl ConversationTasks {
             }))
         })();
         let result = built.and_then(|context| {
-            conversation::create(&f.title, &f.to, context, &f.message).map_err(|e| format!("{e:#}"))
+            conversation::create(f.kind, &f.title, &f.to, context, &f.message)
+                .map_err(|e| format!("{e:#}"))
         });
         match result {
             Ok(id) => {
+                let kind = f.kind;
                 self.compose = None;
                 self.scan();
-                if let Some((p, _)) = self.open.iter().find(|(_, c)| c.id == id) {
-                    let p = p.clone();
-                    self.open_view(p, id);
+                // A question shows the conversation, waiting for the reply; a
+                // task just goes to the task list while the agent works.
+                if kind == ConvKind::Question {
+                    if let Some((p, _)) = self.open.iter().find(|(_, c)| c.id == id) {
+                        let p = p.clone();
+                        self.open_view(p, id);
+                    }
                 }
             }
             Err(e) => f.error = Some(e),
@@ -347,7 +400,18 @@ impl ConversationTasks {
                 ui.set_width(680.0);
                 ui.heading(&c.title);
                 ui.horizontal(|ui| {
+                    ui.weak(match c.kind {
+                        ConvKind::Question => "Question",
+                        ConvKind::Task => "Task",
+                    });
                     ui.weak(&c.id);
+                    if let Some(t) = &c.taken_by {
+                        ui.weak(format!(
+                            "taken by {} {}",
+                            t.name,
+                            crate::pr_dialog::since(&t.at, now)
+                        ));
+                    }
                     if !c.to.is_empty() {
                         ui.weak(format!("for {}", c.to));
                     }
@@ -391,6 +455,15 @@ impl ConversationTasks {
                             };
                             ui.horizontal(|ui| {
                                 ui.label(RichText::new(who).strong().color(color));
+                                match m.report {
+                                    Some(Report::Done) => {
+                                        ui.colored_label(GREEN, "✔ reports the task done");
+                                    }
+                                    Some(Report::Failed) => {
+                                        ui.colored_label(RED, "✘ reports it could not be done");
+                                    }
+                                    None => {}
+                                }
                                 ui.weak(crate::pr_dialog::since(&m.at, now));
                                 if m.from == Author::User {
                                     match &m.seen_at {
@@ -402,23 +475,32 @@ impl ConversationTasks {
                                     };
                                 }
                             });
-                            egui::Frame::group(ui.style()).show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.label(&m.body);
-                            });
+                            if !m.body.is_empty() {
+                                egui::Frame::group(ui.style()).show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.label(&m.body);
+                                });
+                            }
                             ui.add_space(4.0);
                         }
                         if c.waiting_for_agent() {
                             ui.horizontal(|ui| {
                                 ui.spinner();
-                                ui.weak("Waiting for an agent to reply…");
+                                ui.weak(match (c.kind, &c.taken_by) {
+                                    (ConvKind::Task, Some(_)) => "The agent is working on it…",
+                                    (ConvKind::Task, None) => "Waiting for an agent to take it…",
+                                    (ConvKind::Question, _) => "Waiting for an agent to reply…",
+                                });
                             });
                         }
                     });
                 ui.separator();
                 ui.add(
                     egui::TextEdit::multiline(&mut v.follow_up)
-                        .hint_text("Ask further…")
+                        .hint_text(match c.kind {
+                            ConvKind::Question => "Ask further…",
+                            ConvKind::Task => "Further instructions (sends the task back)…",
+                        })
                         .desired_rows(3)
                         .desired_width(f32::INFINITY),
                 );
@@ -451,10 +533,9 @@ impl ConversationTasks {
         }
         if send {
             let text = v.follow_up.clone();
-            let r = conversation::load(&v.path).and_then(|c| {
-                let mut c = c.ok_or_else(|| anyhow::anyhow!("the conversation is gone"))?;
+            let r = conversation::update(&v.path, |c| {
                 c.add(Author::User, "", &text);
-                conversation::save(&v.path, &mut c)
+                Ok(())
             });
             match r {
                 Ok(()) => {

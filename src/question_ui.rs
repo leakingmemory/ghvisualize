@@ -316,8 +316,7 @@ impl QuestionTasks {
                 return action;
             }
             // Re-read: the agent may have withdrawn it meanwhile.
-            let result = question::load(&form.path).and_then(|q| {
-                let mut q = q.ok_or_else(|| anyhow::anyhow!("the question is gone"))?;
+            let result = question::update(&form.path, |q| {
                 if q.status != Status::Pending {
                     anyhow::bail!("the question is already {}", q.status.name());
                 }
@@ -327,7 +326,7 @@ impl QuestionTasks {
                     Vec::new()
                 };
                 q.set_answer(status, choices, &form.text);
-                question::save(&form.path, &mut q)
+                Ok(())
             });
             match result {
                 Ok(()) => {

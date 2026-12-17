@@ -490,6 +490,47 @@ pub fn claim_numbered_file(dir: &Path, prefix: &str, after: u64) -> Result<(Stri
     }
 }
 
+/// A lock older than this was left by a process that died while holding it.
+const STALE_LOCK: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Run `f` while holding the lock `<path>.lock`, so read-modify-write cycles
+/// of the app and of several agents on the same file never interleave. The
+/// lock file is created with `create_new`, which only one process can do;
+/// the others retry for up to 10 seconds. A lock older than 30 seconds is
+/// taken to be left over from a crash and broken.
+pub fn with_lock<T>(path: &Path, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    let lock = path.with_extension("lock");
+    let started = std::time::Instant::now();
+    loop {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock)
+        {
+            Ok(_) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let stale = std::fs::metadata(&lock)
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.elapsed().ok())
+                    .is_some_and(|age| age > STALE_LOCK);
+                if stale {
+                    let _ = std::fs::remove_file(&lock);
+                    continue;
+                }
+                if started.elapsed() > std::time::Duration::from_secs(10) {
+                    bail!("{} is locked by another process", path.display());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(e) => return Err(e).with_context(|| format!("locking {}", path.display())),
+        }
+    }
+    let result = f();
+    let _ = std::fs::remove_file(&lock);
+    result
+}
+
 /// The current time as `YYYY-MM-DDTHH:MM:SSZ`.
 pub fn now_utc() -> String {
     let secs = std::time::SystemTime::now()

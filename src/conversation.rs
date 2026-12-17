@@ -1,14 +1,16 @@
 //! Conversations the user starts with an agent from the ghvisualize window:
-//! the user asks, an agent picks it up with `ghvisualize-agent inbox`, reads
-//! it and replies; the reply is a task for the user, who asks further or
-//! dismisses the conversation. Each conversation is a JSON file.
+//! a question (the agent replies) or a task (the agent reports when it is
+//! done). Agents find them with `ghvisualize-agent inbox`, take one with
+//! `take` (only one agent can), and reply or report; that is a task for the
+//! user, who asks further or dismisses the conversation. Each conversation is
+//! a JSON file, changed only under its lock (see [`update`]).
 
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::agent::{data_dir, now_utc, write_atomic};
+use crate::agent::{data_dir, now_utc, with_lock, write_atomic};
 use crate::question::QuestionContext;
 
 pub const FORMAT_VERSION: u32 = 1;
@@ -26,6 +28,11 @@ pub struct Conversation {
     /// The repository, pull request and files it is about, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<QuestionContext>,
+    #[serde(default)]
+    pub kind: ConvKind,
+    /// The agent that took it (see `take`); it alone replies or reports.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub taken_by: Option<Taken>,
     pub messages: Vec<Message>,
     #[serde(default)]
     pub status: ConvStatus,
@@ -40,6 +47,49 @@ pub enum ConvStatus {
     /// The user closed it; agents leave it alone.
     Dismissed,
 }
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ConvKind {
+    /// The user expects a reply.
+    #[default]
+    Question,
+    /// The user expects the agent to do something and report when done.
+    Task,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Taken {
+    pub name: String,
+    pub at: String,
+}
+
+/// How an agent's report on a task ends it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Report {
+    Done,
+    Failed,
+}
+
+/// Why an agent may not act on a conversation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refusal {
+    /// Another agent took it.
+    TakenBy(String),
+    Dismissed,
+}
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            Refusal::TakenBy(n) => write!(f, "{n} has taken it"),
+            Refusal::Dismissed => f.write_str("the user dismissed it"),
+        }
+    }
+}
+
+impl std::error::Error for Refusal {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -59,6 +109,9 @@ pub struct Message {
     /// When an agent read this (user) message.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seen_at: Option<String>,
+    /// For an agent's report on a task: how it ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report: Option<Report>,
 }
 
 impl Conversation {
@@ -91,7 +144,44 @@ impl Conversation {
             body: body.trim().to_string(),
             at: now_utc(),
             seen_at: None,
+            report: None,
         });
+    }
+
+    /// The report that ends the conversation's current turn, if the last
+    /// message is one.
+    pub fn report(&self) -> Option<Report> {
+        self.last()
+            .filter(|m| m.from == Author::Agent)
+            .and_then(|m| m.report)
+    }
+
+    /// Whether `agent` may act on it: not dismissed, and not taken by
+    /// another agent.
+    pub fn check_agent(&self, agent: &str) -> Result<(), Refusal> {
+        if self.status == ConvStatus::Dismissed {
+            return Err(Refusal::Dismissed);
+        }
+        match &self.taken_by {
+            Some(t) if !t.name.eq_ignore_ascii_case(agent.trim()) => {
+                Err(Refusal::TakenBy(t.name.clone()))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Take it for `agent`. Returns false when the agent already had it.
+    /// Call inside [`update`] so that two agents cannot both succeed.
+    pub fn take(&mut self, agent: &str) -> Result<bool, Refusal> {
+        self.check_agent(agent)?;
+        if self.taken_by.is_some() {
+            return Ok(false);
+        }
+        self.taken_by = Some(Taken {
+            name: agent.trim().to_string(),
+            at: now_utc(),
+        });
+        Ok(true)
     }
 
     /// Mark the user's unread messages as seen by an agent. Returns true
@@ -142,8 +232,22 @@ pub fn save(path: &Path, c: &mut Conversation) -> Result<()> {
     write_atomic(path, serde_json::to_string_pretty(c)?.as_bytes())
 }
 
+/// Load, change and save a conversation under its lock, so concurrent
+/// changes (several agents, the app) are never lost and a `take` has exactly
+/// one winner. `f`'s result is returned; the file is saved only when `f`
+/// succeeds.
+pub fn update<T>(path: &Path, f: impl FnOnce(&mut Conversation) -> Result<T>) -> Result<T> {
+    with_lock(path, || {
+        let mut c = load(path)?.with_context(|| format!("{} does not exist", path.display()))?;
+        let out = f(&mut c)?;
+        save(path, &mut c)?;
+        Ok(out)
+    })
+}
+
 /// Start a conversation with the user's first message; returns its id.
 pub fn create(
+    kind: ConvKind,
     title: &str,
     to: &str,
     context: Option<QuestionContext>,
@@ -174,6 +278,7 @@ pub fn create(
         title,
         to: to.trim().to_string(),
         context,
+        kind,
         created_at: now_utc(),
         ..Conversation::default()
     };
@@ -228,6 +333,62 @@ mod tests {
         assert!(c.is_for(None) && c.is_for(Some("bot")));
         c.to = "Bot".into();
         assert!(c.is_for(Some("bot")) && !c.is_for(Some("other")));
+    }
+
+    #[test]
+    fn one_agent_takes_it() {
+        let mut c = Conversation {
+            kind: ConvKind::Task,
+            ..Conversation::default()
+        };
+        c.add(Author::User, "", "Do it");
+        assert_eq!(c.take("a"), Ok(true));
+        assert_eq!(c.take("A"), Ok(false));
+        assert_eq!(c.take("b"), Err(Refusal::TakenBy("a".into())));
+        assert!(c.check_agent("b").is_err() && c.check_agent("a").is_ok());
+        c.add(Author::Agent, "a", "Done.");
+        c.messages.last_mut().unwrap().report = Some(Report::Done);
+        assert_eq!(c.report(), Some(Report::Done));
+        assert!(c.waiting_for_user());
+        c.add(Author::User, "", "Also this");
+        assert_eq!(c.report(), None);
+        c.status = ConvStatus::Dismissed;
+        assert_eq!(c.check_agent("a"), Err(Refusal::Dismissed));
+    }
+
+    /// Many threads race to take the same conversation through `update`:
+    /// exactly one wins and no change is lost.
+    #[test]
+    fn take_is_safe_under_contention() {
+        let dir = std::env::temp_dir().join(format!("ghvisualize-race-{}", std::process::id()));
+        let path = dir.join("t1.json");
+        let mut c = Conversation {
+            id: "t1".into(),
+            ..Conversation::default()
+        };
+        c.add(Author::User, "", "go");
+        save(&path, &mut c).unwrap();
+        let winners: Vec<bool> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..16)
+                .map(|i| {
+                    let path = path.clone();
+                    s.spawn(move || {
+                        update(&path, |c| {
+                            // Every agent also leaves a note: none may be lost.
+                            c.add(Author::Agent, &format!("agent{i}"), "here");
+                            Ok(c.take(&format!("agent{i}")).is_ok_and(|new| new))
+                        })
+                        .unwrap()
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert_eq!(winners.iter().filter(|w| **w).count(), 1);
+        let c = load(&path).unwrap().unwrap();
+        assert_eq!(c.messages.len(), 17);
+        assert!(!path.with_extension("lock").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
