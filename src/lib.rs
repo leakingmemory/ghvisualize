@@ -4,6 +4,7 @@
 
 pub mod agent;
 pub mod backend;
+pub mod config;
 pub mod diff;
 pub mod merge;
 pub mod model;

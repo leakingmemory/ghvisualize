@@ -3,14 +3,13 @@
 
 mod about;
 mod app;
-mod config;
 mod diff_window;
 mod merge_dialog;
 mod pr_dialog;
 
 // The shared modules live in the library, so `crate::model` and friends keep
 // working in the app's own modules.
-use ghvisualize::{agent, backend, diff, merge, model, review, stack};
+use ghvisualize::{agent, backend, config, diff, merge, model, review, stack};
 
 /// Desktop file id of the running package: `<id>.desktop` in Flatpak,
 /// `<snap>_<app>.desktop` in a snap, `ghvisualize.desktop` otherwise.

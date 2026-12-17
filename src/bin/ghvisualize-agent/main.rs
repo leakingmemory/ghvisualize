@@ -16,6 +16,16 @@ use ghvisualize::model::{PullRequest, RepoEntry};
 use ghvisualize::{backend, diff};
 
 mod help;
+mod info;
+
+/// Flags (options without a value) the tool knows.
+const FLAGS: [&str; 5] = [
+    "--json",
+    "--refresh",
+    "--no-counts",
+    "--review-requested",
+    "--no-drafts",
+];
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -57,7 +67,7 @@ macro_rules! usage {
 struct Args {
     positional: Vec<String>,
     options: Vec<(String, String)>,
-    json: bool,
+    flags: Vec<String>,
     help: bool,
     version: bool,
 }
@@ -68,15 +78,23 @@ impl Args {
         let mut it = raw.into_iter();
         while let Some(arg) = it.next() {
             match arg.as_str() {
-                "--json" => a.json = true,
+                f if FLAGS.contains(&f) => {
+                    if !a.flags.iter().any(|x| x == f) {
+                        a.flags.push(arg);
+                    }
+                }
                 "-h" | "--help" => a.help = true,
                 "-V" | "--version" => a.version = true,
-                "-C" | "--repo" | "--body" | "--body-file" | "--file" | "--line"
-                | "--start-line" | "--side" => {
+                "-C" | "--repo" | "-R" | "--repo-name" | "--body" | "--body-file" | "--file"
+                | "--line" | "--start-line" | "--side" | "--max-age" | "--author" | "--limit" => {
                     let Some(v) = it.next() else {
                         usage!("{arg} needs a value");
                     };
-                    let name = if arg == "-C" { "--repo".into() } else { arg };
+                    let name = match arg.as_str() {
+                        "-C" => "--repo".into(),
+                        "-R" => "--repo-name".into(),
+                        _ => arg,
+                    };
                     if a.options.iter().any(|(n, _)| *n == name) {
                         usage!("{name} given twice");
                     }
@@ -84,8 +102,13 @@ impl Args {
                 }
                 s if s.starts_with("--") && s.contains('=') => {
                     let (k, v) = s.split_once('=').unwrap();
-                    let mut again = Args::parse(vec![k.to_string(), v.to_string()])?;
-                    a.options.append(&mut again.options);
+                    let again = Args::parse(vec![k.to_string(), v.to_string()])?;
+                    for (n, v) in again.options {
+                        if a.options.iter().any(|(x, _)| *x == n) {
+                            usage!("{n} given twice");
+                        }
+                        a.options.push((n, v));
+                    }
                 }
                 s if s.starts_with('-') && s != "-" => {
                     usage!("unknown option {s}")
@@ -146,14 +169,55 @@ impl Args {
         }
     }
 
+    fn flag(&self, name: &str) -> bool {
+        self.flags.iter().any(|f| f == name)
+    }
+
     /// Fail on options the command does not use, so typos are not ignored.
+    /// The repository options apply to every command.
     fn only(&self, allowed: &[&str]) -> Result<()> {
-        for (n, _) in &self.options {
-            if n != "--repo" && !allowed.contains(&n.as_str()) {
+        let names = self.options.iter().map(|(n, _)| n).chain(&self.flags);
+        for n in names {
+            if !["--repo", "--repo-name"].contains(&n.as_str()) && !allowed.contains(&n.as_str()) {
                 usage!("{n} does not apply to this command");
             }
         }
         Ok(())
+    }
+
+    /// --max-age in seconds (default 10 minutes); --refresh means 0.
+    fn max_age(&self) -> Result<i64> {
+        if self.flag("--refresh") {
+            if self.get("--max-age").is_some() {
+                usage!("give either --refresh or --max-age");
+            }
+            return Ok(0);
+        }
+        match self.get("--max-age") {
+            None => Ok(info::DEFAULT_MAX_AGE),
+            Some(v) => match v.parse::<i64>() {
+                Ok(n) if n >= 0 => Ok(n),
+                _ => usage!("--max-age is a number of seconds, not {v:?}"),
+            },
+        }
+    }
+
+    /// The repository: -R owner/name (one ghvisualize monitors), -C <clone>,
+    /// or the clone around the current directory.
+    fn repo(&self) -> Result<RepoEntry> {
+        match (self.get("--repo"), self.get("--repo-name")) {
+            (Some(_), Some(_)) => usage!("give either -C <clone> or -R <owner/name>"),
+            (None, Some(name)) => info::find_known(name),
+            (dir, None) => {
+                let dir = dir.unwrap_or(".");
+                backend::resolve_clone(Path::new(dir)).with_context(|| {
+                    format!(
+                        "{dir} is not a clone of a GitHub repository; pass -C <clone> or \
+                         -R <owner/name> (`ghvisualize-agent repos` lists the known ones)"
+                    )
+                })
+            }
+        }
     }
 }
 
@@ -203,6 +267,16 @@ fn run(raw: Vec<String>) -> Result<()> {
     }
     // Errors about how the command was used point at its help page.
     let hint = format!("see ghvisualize-agent {cmd} --help");
+    let with_hint = |e: anyhow::Error| {
+        if is_usage_error(&e) {
+            anyhow!("{e:#} ({hint})")
+        } else {
+            e
+        }
+    };
+    if cmd == "repos" || cmd == "prs" {
+        return run_listing(cmd, rest, &args).map_err(with_hint);
+    }
     let number: u64 = rest
         .first()
         .ok_or_else(|| anyhow!("{cmd} needs a pull request number ({hint})"))?
@@ -210,19 +284,67 @@ fn run(raw: Vec<String>) -> Result<()> {
         .parse()
         .map_err(|_| anyhow!("{:?} is not a pull request number ({hint})", rest[0]))?;
     let extra = &rest[1..];
-    let dir = args.get("--repo").unwrap_or(".");
-    let repo = backend::resolve_clone(Path::new(dir))
-        .with_context(|| format!("{dir} is not a clone of a GitHub repository"))?;
+    let repo = args.repo().map_err(with_hint)?;
     let path = agent::draft_path(&repo, number)?;
-    let result = run_command(cmd, number, extra, &args, &repo, &path);
+    run_command(cmd, number, extra, &args, &repo, &path).map_err(with_hint)
+}
 
-    result.map_err(|e| {
-        if is_usage_error(&e) {
-            anyhow!("{e:#} ({hint})")
-        } else {
-            e
+/// The `repos` and `prs` commands, which take no pull request number.
+fn run_listing(cmd: &str, rest: &[String], args: &Args) -> Result<()> {
+    if let Some(x) = rest.first() {
+        usage!("unexpected argument {x:?}");
+    }
+    let json = args.flag("--json");
+    if cmd == "repos" {
+        args.only(&["--json", "--refresh", "--max-age", "--no-counts"])?;
+        if args.get("--repo").is_some() || args.get("--repo-name").is_some() {
+            usage!("repos lists every repository; -C and -R do not apply");
         }
-    })
+        let infos = info::repos(!args.flag("--no-counts"), args.max_age()?)?;
+        if json {
+            println!("{}", serde_json::to_string_pretty(&infos)?);
+        } else {
+            print!("{}", info::format_repos(&infos));
+        }
+        return Ok(());
+    }
+    args.only(&[
+        "--json",
+        "--refresh",
+        "--max-age",
+        "--author",
+        "--review-requested",
+        "--no-drafts",
+        "--limit",
+    ])?;
+    let author = args.get("--author").unwrap_or("all");
+    if !["all", "others", "mine", "bots"].contains(&author) {
+        usage!("--author is all, others, mine or bots, not {author:?}");
+    }
+    let limit = match args.get("--limit") {
+        None => None,
+        Some(v) => match v.parse::<usize>() {
+            Ok(n) if n > 0 => Some(n),
+            _ => usage!("--limit is a positive number, not {v:?}"),
+        },
+    };
+    let max_age = args.max_age()?;
+    let repo = args.repo()?;
+    let mut listing = info::prs(&repo, max_age)?;
+    let total = listing.prs.len();
+    info::PrFilter {
+        author: author.to_string(),
+        review_requested: args.flag("--review-requested"),
+        drafts: !args.flag("--no-drafts"),
+        limit,
+    }
+    .apply(&mut listing.prs);
+    if json {
+        println!("{}", serde_json::to_string_pretty(&listing)?);
+    } else {
+        print!("{}", info::format_prs(&listing, total));
+    }
+    Ok(())
 }
 
 fn run_command(
@@ -276,9 +398,9 @@ fn run_command(
         }
         "list" => {
             no_extra()?;
-            args.only(&[])?;
+            args.only(&["--json"])?;
             let draft = agent::load(path)?;
-            if args.json {
+            if args.flag("--json") {
                 println!("{}", serde_json::to_string_pretty(&draft)?);
             } else {
                 match draft {
@@ -636,6 +758,42 @@ mod tests {
             assert!(help::OVERVIEW.contains(&format!("  {name} ")), "{name}");
         }
         assert!(help::all().contains(help::COMMENT));
+    }
+
+    /// repos and prs against the configuration in XDG_CONFIG_HOME:
+    /// GHVISUALIZE_REVIEWS_DIR=<scratch> XDG_CONFIG_HOME=<scratch config>
+    /// REPO_NAME=<owner/name> cargo test --bin ghvisualize-agent live_listing
+    ///   -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn live_listing() {
+        assert!(std::env::var_os("GHVISUALIZE_REVIEWS_DIR").is_some());
+        let name = std::env::var("REPO_NAME").unwrap();
+        let cmd = |a: &[&str]| {
+            let t = std::time::Instant::now();
+            let r = run(args(a));
+            println!(
+                "$ {} -> {:?} in {:.1}s",
+                a.join(" "),
+                r.as_ref().map_err(|e| format!("{e:#}")),
+                t.elapsed().as_secs_f32()
+            );
+            r
+        };
+        cmd(&["repos", "--no-counts"]).unwrap();
+        cmd(&["repos", "--refresh"]).unwrap();
+        cmd(&["repos", "--json"]).unwrap();
+        cmd(&["-R", &name, "prs", "--refresh", "--limit", "5"]).unwrap();
+        // From the cache this time.
+        cmd(&[
+            "-R", &name, "prs", "--author", "bots", "--json", "--limit", "2",
+        ])
+        .unwrap();
+        cmd(&["-R", &name, "prs", "--review-requested"]).unwrap();
+        assert!(cmd(&["-R", "no/such", "prs"]).is_err());
+        assert!(cmd(&["repos", "-R", &name]).is_err());
+        assert!(cmd(&["prs", "--author", "x"]).is_err());
+        assert!(cmd(&["prs", "--refresh", "--max-age", "5"]).is_err());
     }
 
     /// Runs every command against a real pull request:

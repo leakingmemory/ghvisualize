@@ -95,7 +95,9 @@ writes a local draft that the pull request's diff window in ghvisualize
 shows, live, while the agent works. You decide what gets posted.
 
 ```sh
-cd path/to/clone          # or pass -C path/to/clone
+ghvisualize-agent repos                          # monitored repos, PR counts, review requests
+ghvisualize-agent -R owner/repo prs --review-requested   # open PRs waiting for you
+cd path/to/clone          # or pass -C path/to/clone, or -R owner/repo
 ghvisualize-agent show 123                       # PR, open threads, numbered diff
 ghvisualize-agent note 123 --body "Overall this moves parsing into one place."
 ghvisualize-agent note 123 --file src/lib.rs --line 40 --body "Hot path: allocates per call."
@@ -106,12 +108,18 @@ ghvisualize-agent verdict 123 request-changes --body-file review.md
 ghvisualize-agent list 123                       # or --json; remove 123 c3; clear 123
 ```
 
+- **`repos` and `prs`** read the repositories from ghvisualize's
+  configuration (including the Flatpak's and the snap's) and cache what they
+  fetch for 10 minutes; `--refresh` fetches now, `--max-age` sets the limit.
 - **Notes** are for you only: about the change in general, a file or lines.
 - **Comments** are staged for posting on lines of the diff. The tool checks
   that the lines are in the diff (GitHub refuses comments elsewhere); `show`
   prints every line with its old and new number.
 - **The verdict** is `approve`, `approve-with-comment` or `request-changes`
   with its text.
+- `ghvisualize-agent --help`, `<command> --help` and `help all` describe
+  every command, option and output format, so an agent can learn the tool
+  from it alone.
 
 In the diff window the draft appears as an "Agent review" panel with the
 recommendation and general notes, and inline: teal agent notes and orange

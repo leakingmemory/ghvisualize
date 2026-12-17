@@ -233,6 +233,13 @@ pub fn draft_path(repo: &RepoEntry, number: u64) -> Result<PathBuf> {
     Ok(repo_dir(&repo.host, &repo.owner, &repo.name)?.join(format!("{number}.json")))
 }
 
+/// A cache file of `ghvisualize-agent` for a repository.
+pub fn cache_path(repo: &RepoEntry, name: &str) -> Result<PathBuf> {
+    Ok(repo_dir(&repo.host, &repo.owner, &repo.name)?
+        .join("cache")
+        .join(name))
+}
+
 /// Where the diff of a commit is cached for line checks.
 pub fn diff_cache_path(repo: &RepoEntry, number: u64, commit: &str) -> Result<PathBuf> {
     if !commit.chars().all(|c| c.is_ascii_hexdigit()) {

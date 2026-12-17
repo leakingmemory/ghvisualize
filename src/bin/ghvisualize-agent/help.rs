@@ -10,11 +10,21 @@ The reviewer sees the draft live in the ghvisualize app (the pull request's
 diff window), edits it there and decides what to post.
 
 Usage:
-  ghvisualize-agent [-C DIR] <command> <PR> [arguments] [options]
+  ghvisualize-agent repos [options]
+  ghvisualize-agent [-C DIR|-R REPO] prs [options]
+  ghvisualize-agent [-C DIR|-R REPO] <command> <PR> [arguments] [options]
   ghvisualize-agent help [<command> | all]
   ghvisualize-agent <command> --help
 
-Commands:
+Finding work:
+  repos     List the repositories ghvisualize monitors (with their local
+            clones) and their open pull request counts, including how many
+            request your review.
+  prs       List a repository's open pull requests: author, state, CI,
+            stacking, whether your review is requested, whether a draft
+            review exists.
+
+Reviewing one pull request:
   show      Print the pull request, its open review threads, the current
             draft and the diff with old/new line numbers. Start here.
   note      Add a note for the reviewer (never posted): about the change in
@@ -32,6 +42,9 @@ Global options:
   -C, --repo DIR   A local clone of the repository (default: the current
                    directory). The GitHub host, owner and name come from its
                    git remote (origin, or else the first remote).
+  -R, --repo-name REPO
+                   A repository ghvisualize monitors, as OWNER/NAME (or
+                   HOST/OWNER/NAME), instead of -C. `repos` lists them.
   -h, --help       Help for the tool, or for a command after its name.
   -V, --version    Print the version.
 
@@ -45,10 +58,20 @@ Notes, comments and the verdict:
     need the review text that would be posted with it.
 
 Suggested workflow:
-  1. ghvisualize-agent show <PR>            read the change and line numbers
-  2. note / comment for each finding        one finding per item
-  3. ghvisualize-agent verdict <PR> ...     the overall recommendation
-  4. ghvisualize-agent list <PR>            check the result
+  1. ghvisualize-agent repos                which repositories, how busy
+  2. ghvisualize-agent -R O/N prs --review-requested
+                                            pull requests waiting for you
+  3. ghvisualize-agent -R O/N show <PR>     read the change and line numbers
+  4. note / comment for each finding        one finding per item
+  5. ghvisualize-agent -R O/N verdict <PR> ...
+                                            the overall recommendation
+  6. ghvisualize-agent -R O/N list <PR>     check the result
+
+Freshness:
+  repos and prs cache what they fetch from GitHub and fetch again when it is
+  older than 10 minutes; --refresh fetches now, --max-age SECONDS sets the
+  limit. show, note, comment and verdict always use the current state of
+  the pull request.
 
 Output and exit status:
   Commands print a short confirmation (with the new item's id) on standard
@@ -59,11 +82,96 @@ Run `ghvisualize-agent help <command>` for a command's details, or
 `ghvisualize-agent help all` for everything at once.
 ";
 
+pub const REPOS: &str = "\
+ghvisualize-agent repos: list the repositories ghvisualize monitors
+
+Usage:
+  ghvisualize-agent repos [--json] [--refresh | --max-age SECONDS]
+                          [--no-counts]
+
+Lists the repositories in ghvisualize's configuration: those added to the
+app with File → Add repository. Each is a local clone; the GitHub host,
+owner and name come from the clone's git remote. Configurations of the
+Flatpak and snap packages are read too.
+
+For each repository it prints:
+  OWNER/NAME (HOST)  CLONE-PATH
+      N open PRs: A by others, B mine, C by bots; D request your review ·
+      E open issues · fetched <when>
+\"request your review\" counts pull requests that ask the signed-in GitHub
+user for a review, directly or through a team.
+
+Options:
+  --json              Print a JSON array instead, one object per repository:
+                      {\"repo\": \"OWNER/NAME\", \"host\", \"path\", \"config\",
+                       \"counts\": {\"open_issues\", \"open_prs\", \"others\",
+                                  \"mine\", \"bots\", \"review_requested\",
+                                  \"complete\"},
+                       \"fetched_at\": \"<UTC time>\", \"error\": \"...\"}
+                      (counts and fetched_at are absent with --no-counts or
+                      when fetching failed; error says why).
+  --refresh           Fetch the counts now instead of using cached ones.
+  --max-age SECONDS   Use cached counts up to this old (default 600).
+  --no-counts         Only list the repositories; contacts nothing.
+
+Use OWNER/NAME with -R in the other commands.
+
+Examples:
+  ghvisualize-agent repos
+  ghvisualize-agent repos --refresh --json
+";
+
+pub const PRS: &str = "\
+ghvisualize-agent prs: list a repository's open pull requests
+
+Usage:
+  ghvisualize-agent [-C DIR|-R REPO] prs [--author all|others|mine|bots]
+                    [--review-requested] [--no-drafts] [--limit N] [--json]
+                    [--refresh | --max-age SECONDS]
+
+Lists the open pull requests, most recently updated first. Each takes two
+lines:
+  #NUMBER  TITLE
+        by AUTHOR (mine|other|bot) · BASE ← HEAD · +ADDED -REMOVED in N files ·
+        updated <when> · [tags]
+Tags: draft; approved / changes requested / review required; REVIEW
+REQUESTED FROM YOU; checks <state>; conflicts; stacked on #N (its base is
+that pull request's branch); has agent draft (a ghvisualize-agent draft
+exists for it).
+
+Options:
+  --author WHO          all (default), others (people other than you), mine,
+                        or bots (GitHub Apps such as Dependabot).
+  --review-requested    Only pull requests that request your review (directly
+                        or through a team).
+  --no-drafts           Leave out draft pull requests.
+  --limit N             At most N pull requests (after filtering).
+  --json                Print JSON instead:
+                        {\"repo\", \"host\", \"path\", \"viewer\" (your login),
+                         \"fetched_at\", \"prs\": [{\"number\", \"title\", \"url\",
+                         \"author\", \"author_kind\", \"draft\",
+                         \"review_decision\", \"review_requested_from_you\",
+                         \"requested_reviewers\", \"checks\", \"mergeable\",
+                         \"head_ref\", \"base_ref\", \"head_commit\",
+                         \"stacked_on\", \"labels\", \"additions\", \"deletions\",
+                         \"changed_files\", \"created_at\", \"updated_at\",
+                         \"has_review_draft\"}]}
+  --refresh             Fetch now instead of using the cached list.
+  --max-age SECONDS     Use a cached list up to this old (default 600).
+
+Fetching a repository with hundreds of open pull requests takes a while
+(progress goes to standard error); the cache makes later calls quick.
+
+Examples:
+  ghvisualize-agent -R astral-sh/uv prs --review-requested
+  ghvisualize-agent prs --author others --no-drafts --limit 20 --json
+";
+
 pub const SHOW: &str = "\
 ghvisualize-agent show: print a pull request for review
 
 Usage:
-  ghvisualize-agent [-C DIR] show <PR>
+  ghvisualize-agent [-C DIR|-R REPO] show <PR>
 
 Prints, in this order:
   1. The number and title, URL, author, base and head branches, the head
@@ -96,9 +204,9 @@ pub const NOTE: &str = "\
 ghvisualize-agent note: add a note for the reviewer (never posted)
 
 Usage:
-  ghvisualize-agent [-C DIR] note <PR> --body TEXT
-  ghvisualize-agent [-C DIR] note <PR> --file PATH --body TEXT
-  ghvisualize-agent [-C DIR] note <PR> --file PATH --line N [--start-line N]
+  ghvisualize-agent [-C DIR|-R REPO] note <PR> --body TEXT
+  ghvisualize-agent [-C DIR|-R REPO] note <PR> --file PATH --body TEXT
+  ghvisualize-agent [-C DIR|-R REPO] note <PR> --file PATH --line N [--start-line N]
                                        [--side new|old] --body TEXT
 
 A note tells the reviewer what deserves attention: a risk, something
@@ -136,7 +244,7 @@ pub const COMMENT: &str = "\
 ghvisualize-agent comment: stage a comment for the reviewer to post
 
 Usage:
-  ghvisualize-agent [-C DIR] comment <PR> --file PATH --line N
+  ghvisualize-agent [-C DIR|-R REPO] comment <PR> --file PATH --line N
                                           [--start-line N] [--side new|old]
                                           --body TEXT
 
@@ -181,9 +289,9 @@ pub const VERDICT: &str = "\
 ghvisualize-agent verdict: set the overall recommendation
 
 Usage:
-  ghvisualize-agent [-C DIR] verdict <PR> approve
-  ghvisualize-agent [-C DIR] verdict <PR> approve-with-comment --body TEXT
-  ghvisualize-agent [-C DIR] verdict <PR> request-changes --body TEXT
+  ghvisualize-agent [-C DIR|-R REPO] verdict <PR> approve
+  ghvisualize-agent [-C DIR|-R REPO] verdict <PR> approve-with-comment --body TEXT
+  ghvisualize-agent [-C DIR|-R REPO] verdict <PR> request-changes --body TEXT
 
 Kinds:
   approve               Approve without a comment. Takes no text.
@@ -213,7 +321,7 @@ pub const LIST: &str = "\
 ghvisualize-agent list: print the draft
 
 Usage:
-  ghvisualize-agent [-C DIR] list <PR> [--json]
+  ghvisualize-agent [-C DIR|-R REPO] list <PR> [--json]
 
 Prints the verdict and then each item as
   <id> <note|comment> <location>[ [posted]| [left out]]
@@ -243,7 +351,7 @@ pub const REMOVE: &str = "\
 ghvisualize-agent remove: remove items from the draft
 
 Usage:
-  ghvisualize-agent [-C DIR] remove <PR> <ID>...
+  ghvisualize-agent [-C DIR|-R REPO] remove <PR> <ID>...
 
 Removes the items with these ids (as printed by `list`, such as n1 or c2);
 \"verdict\" removes the verdict. If any id does not exist, nothing is
@@ -258,7 +366,7 @@ pub const CLEAR: &str = "\
 ghvisualize-agent clear: delete the whole draft
 
 Usage:
-  ghvisualize-agent [-C DIR] clear <PR>
+  ghvisualize-agent [-C DIR|-R REPO] clear <PR>
 
 Deletes every note, staged comment and the verdict for the pull request,
 including what the reviewer has marked as posted or left out. Succeeds when
@@ -275,6 +383,9 @@ Where drafts are kept:
   GHVISUALIZE_REVIEWS_DIR overrides the directory. The app reads the same
   files, so it shows changes while the agent works.
 
+Cached GitHub data (for repos and prs) is kept next to the drafts, under
+  <host>/<owner>/<repo>/cache/.
+
 Requirements:
   gh (logged in for the repository's host) and git on PATH.
 ";
@@ -282,6 +393,8 @@ Requirements:
 /// The help page of a command, if it exists.
 pub fn command(name: &str) -> Option<&'static str> {
     Some(match name {
+        "repos" => REPOS,
+        "prs" => PRS,
         "show" => SHOW,
         "note" => NOTE,
         "comment" => COMMENT,
@@ -293,8 +406,8 @@ pub fn command(name: &str) -> Option<&'static str> {
     })
 }
 
-pub const COMMANDS: [&str; 7] = [
-    "show", "note", "comment", "verdict", "list", "remove", "clear",
+pub const COMMANDS: [&str; 9] = [
+    "repos", "prs", "show", "note", "comment", "verdict", "list", "remove", "clear",
 ];
 
 /// Every page, for `help all`.

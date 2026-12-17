@@ -35,6 +35,44 @@ pub fn config_path() -> Option<PathBuf> {
         .map(|d| d.config_dir().join("config.json"))
 }
 
+/// Every place an installed ghvisualize may keep its configuration: this
+/// process's own, the Flatpak's and the snap's (the packaged apps keep their
+/// configuration in their own directories). For tools outside the app.
+pub fn known_config_paths() -> Vec<PathBuf> {
+    let mut paths: Vec<PathBuf> = config_path().into_iter().collect();
+    // Seen from inside a sandbox, HOME may not be the real home.
+    let home = std::env::var_os("SNAP_REAL_HOME")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from);
+    if let Some(home) = home {
+        paths.push(home.join(".var/app/org.radiotube.ghvisualize/config/ghvisualize/config.json"));
+        paths.push(home.join("snap/ghvisualize/current/.config/ghvisualize/config.json"));
+    }
+    let mut seen = std::collections::HashSet::new();
+    paths.retain(|p| seen.insert(p.clone()));
+    paths
+}
+
+/// The repositories of every ghvisualize configuration found, each once
+/// (by clone path), with the configuration file it came from.
+pub fn known_repos() -> Vec<(RepoEntry, PathBuf)> {
+    let mut out: Vec<(RepoEntry, PathBuf)> = Vec::new();
+    for path in known_config_paths() {
+        let Some(c) = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<Config>(&s).ok())
+        else {
+            continue;
+        };
+        for r in c.repos.into_iter().filter(|r| !r.path.is_empty()) {
+            if !out.iter().any(|(o, _)| o.path == r.path) {
+                out.push((r, path.clone()));
+            }
+        }
+    }
+    out
+}
+
 impl Config {
     pub fn load() -> Self {
         config_path()

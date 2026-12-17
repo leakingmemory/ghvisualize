@@ -274,7 +274,9 @@ fn graphql(repo: &RepoEntry, query: &str, cursor: Option<&str>) -> Result<Value>
     graphql_vars(&repo.host, query, &vars)
 }
 
-fn fetch_issues_and_prs(repo: &RepoEntry) -> (Section<IssueSummary>, Section<PrSummary>) {
+/// Open issue and pull request counts of a repository, with the pull
+/// requests split by author. Blocking; call from a worker thread.
+pub fn fetch_issues_and_prs(repo: &RepoEntry) -> (Section<IssueSummary>, Section<PrSummary>) {
     let q = format!(
         "repo:{}/{} is:pr is:open review-requested:@me",
         repo.owner, repo.name
@@ -324,6 +326,46 @@ fn fetch_issues_and_prs(repo: &RepoEntry) -> (Section<IssueSummary>, Section<PrS
         }
     }
     (Ok(issues), Ok(prs))
+}
+
+const REVIEW_REQUESTED_QUERY: &str = r#"
+query($q: String!, $cursor: String) {
+  search(query: $q, type: ISSUE, first: 100, after: $cursor) {
+    pageInfo { hasNextPage endCursor }
+    nodes { ... on PullRequest { number } }
+  }
+}"#;
+
+/// Numbers of the open pull requests that request a review from the
+/// signed-in user, directly or through a team.
+pub fn fetch_review_requested(repo: &RepoEntry) -> Result<Vec<u64>> {
+    let q = format!(
+        "repo:{}/{} is:pr is:open review-requested:@me",
+        repo.owner, repo.name
+    );
+    let mut numbers = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let mut vars = vec![("q", q.as_str())];
+        if let Some(c) = &cursor {
+            vars.push(("cursor", c.as_str()));
+        }
+        let v = graphql_vars(&repo.host, REVIEW_REQUESTED_QUERY, &vars)?;
+        let s = &v["data"]["search"];
+        numbers.extend(
+            s["nodes"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|n| n["number"].as_u64()),
+        );
+        match s["pageInfo"]["endCursor"].as_str() {
+            Some(c) if s["pageInfo"]["hasNextPage"].as_bool() == Some(true) => {
+                cursor = Some(c.to_string())
+            }
+            _ => return Ok(numbers),
+        }
+    }
 }
 
 /// Who opened a pull request, from its `author { __typename login }`.
