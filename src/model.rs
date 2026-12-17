@@ -157,6 +157,33 @@ pub struct PullRequestList {
     pub merge: crate::merge::MergeSettings,
 }
 
+/// A review comment thread attached to a pull request's diff.
+#[derive(Debug, Clone, Default)]
+pub struct ReviewThread {
+    pub path: String,
+    /// Line in the new file (right side) or old file (left side) of the
+    /// current diff; None for outdated threads and file-level comments.
+    pub line: Option<u32>,
+    /// First line of a multi-line comment.
+    pub start_line: Option<u32>,
+    /// The thread is on the old (left) side of the diff.
+    pub left_side: bool,
+    /// Commented on the whole file rather than a line.
+    pub file_level: bool,
+    pub is_resolved: bool,
+    /// The code it was written on has changed since.
+    pub is_outdated: bool,
+    pub comments: Vec<ReviewComment>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ReviewComment {
+    pub author: String,
+    pub body: String,
+    pub created_at: String,
+    pub url: String,
+}
+
 /// Seconds since the Unix epoch for an RFC 3339 UTC timestamp such as
 /// `2026-12-16T14:49:01Z` (the format the GitHub API uses).
 pub fn parse_utc_timestamp(s: &str) -> Option<i64> {

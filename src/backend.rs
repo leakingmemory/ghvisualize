@@ -179,6 +179,23 @@ query($owner: String!, $name: String!, $cursor: String) {
   }
 }"#;
 
+const REVIEW_THREADS_QUERY: &str = r#"
+query($owner: String!, $name: String!, $number: Int!, $cursor: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      reviewThreads(first: 50, after: $cursor) {
+        pageInfo { hasNextPage endCursor }
+        nodes {
+          path line startLine diffSide subjectType isResolved isOutdated
+          comments(first: 100) {
+            nodes { author { login } body createdAt url }
+          }
+        }
+      }
+    }
+  }
+}"#;
+
 /// Upper bound on how many open PRs the dialog loads.
 const MAX_PULL_REQUESTS: usize = 1000;
 /// PRs per GraphQL page. The query is heavy (labels, reviewers, CI status):
@@ -304,6 +321,81 @@ fn is_timeout(err: &str) -> bool {
     ["HTTP 502", "HTTP 503", "HTTP 504", "timed out", "timeout"]
         .iter()
         .any(|m| err.contains(m))
+}
+
+/// The review comment threads of a pull request. Blocking.
+pub fn fetch_review_threads(repo: &RepoEntry, number: u64) -> Result<Vec<ReviewThread>> {
+    let mut threads = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let q = format!("query={REVIEW_THREADS_QUERY}");
+        let (o, n) = (
+            format!("owner={}", repo.owner),
+            format!("name={}", repo.name),
+        );
+        let num = format!("number={number}");
+        let mut args = vec![
+            "api",
+            "graphql",
+            "--hostname",
+            &repo.host,
+            "-f",
+            &q,
+            "-f",
+            &o,
+            "-f",
+            &n,
+            // -F: the number is an Int.
+            "-F",
+            &num,
+        ];
+        let c;
+        if let Some(cur) = &cursor {
+            c = format!("cursor={cur}");
+            args.extend(["-f", &c]);
+        }
+        let v = gh_json(&repo.host, &args)?;
+        if let Some(errs) = v["errors"].as_array().filter(|e| !e.is_empty()) {
+            bail!("{}", errs[0]["message"].as_str().unwrap_or("GraphQL error"));
+        }
+        let conn = &v["data"]["repository"]["pullRequest"]["reviewThreads"];
+        threads.extend(parse_review_threads(&conn["nodes"]));
+        if conn["pageInfo"]["hasNextPage"].as_bool() == Some(true) {
+            cursor = conn["pageInfo"]["endCursor"].as_str().map(String::from);
+        } else {
+            return Ok(threads);
+        }
+    }
+}
+
+fn parse_review_threads(nodes: &Value) -> Vec<ReviewThread> {
+    let s = |v: &Value| v.as_str().unwrap_or_default().to_string();
+    let line = |v: &Value| v.as_u64().map(|n| n as u32);
+    nodes
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|t| ReviewThread {
+            path: s(&t["path"]),
+            line: line(&t["line"]),
+            start_line: line(&t["startLine"]),
+            left_side: t["diffSide"].as_str() == Some("LEFT"),
+            file_level: t["subjectType"].as_str() == Some("FILE"),
+            is_resolved: t["isResolved"].as_bool().unwrap_or(false),
+            is_outdated: t["isOutdated"].as_bool().unwrap_or(false),
+            comments: t["comments"]["nodes"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|c| ReviewComment {
+                    author: c["author"]["login"].as_str().unwrap_or("ghost").to_string(),
+                    body: s(&c["body"]),
+                    created_at: s(&c["createdAt"]),
+                    url: s(&c["url"]),
+                })
+                .collect(),
+        })
+        .collect()
 }
 
 /// The diff of a pull request, from GitHub or, when GitHub refuses it as too
@@ -876,6 +968,29 @@ mod tests {
     }
 
     #[test]
+    fn parses_review_threads() {
+        let nodes: Value = serde_json::from_str(
+            r#"[{"path": "a.rs", "line": 12, "startLine": 10, "diffSide": "RIGHT",
+                 "subjectType": "LINE", "isResolved": false, "isOutdated": false,
+                 "comments": {"nodes": [{"author": {"login": "bob"}, "body": "Why?",
+                   "createdAt": "2026-12-01T10:00:00Z", "url": "u"}]}},
+                {"path": "b.rs", "line": null, "diffSide": "LEFT", "subjectType": "FILE",
+                 "isResolved": true, "isOutdated": true,
+                 "comments": {"nodes": [{"author": null, "body": "x"}]}}]"#,
+        )
+        .unwrap();
+        let t = parse_review_threads(&nodes);
+        assert_eq!(
+            (t[0].line, t[0].start_line, t[0].left_side),
+            (Some(12), Some(10), false)
+        );
+        assert_eq!(t[0].comments[0].author, "bob");
+        assert!(t[1].left_side && t[1].file_level && t[1].is_resolved && t[1].is_outdated);
+        assert_eq!(t[1].line, None);
+        assert_eq!(t[1].comments[0].author, "ghost");
+    }
+
+    #[test]
     fn recognises_timeouts() {
         assert!(is_timeout("gh: HTTP 502"));
         assert!(is_timeout(
@@ -918,6 +1033,51 @@ mod tests {
 
 #[cfg(test)]
 mod live {
+    /// REPO_DIR: a clone of a repository whose recent PRs have review comments.
+    #[test]
+    #[ignore]
+    fn live_review_threads() {
+        let dir = std::env::var("REPO_DIR").unwrap();
+        let r = super::resolve_clone(std::path::Path::new(&dir)).unwrap();
+        let list = super::fetch_pull_requests_paged(&r, |_| {}).unwrap();
+        let (mut prs_with, mut total, mut on_line, mut at_file, mut elsewhere) = (0, 0, 0, 0, 0);
+        for p in list.prs.iter().take(40) {
+            let threads = super::fetch_review_threads(&r, p.number).unwrap();
+            if threads.is_empty() {
+                continue;
+            }
+            let Ok((text, _)) = super::pull_request_diff(&r, p) else {
+                continue;
+            };
+            let d = crate::diff::parse(&text);
+            let pl = crate::review::place(&d, &threads, false);
+            prs_with += 1;
+            total += threads.len();
+            on_line += pl.at_line.values().map(Vec::len).sum::<usize>();
+            at_file += pl.at_file.values().map(Vec::len).sum::<usize>();
+            elsewhere += pl.elsewhere.len();
+            // Current (not outdated) line threads are on lines of the current
+            // diff: they must all land on a line.
+            for (ti, t) in threads.iter().enumerate() {
+                if t.line.is_some() && !t.file_level && !t.is_outdated {
+                    assert!(
+                        pl.at_line.values().any(|v| v.contains(&ti)),
+                        "#{}: thread on {}:{:?} (left: {}) not placed on a line",
+                        p.number,
+                        t.path,
+                        t.line,
+                        t.left_side
+                    );
+                }
+            }
+        }
+        println!(
+            "{prs_with} PRs with threads: {total} threads, {on_line} on lines, \
+             {at_file} under file headers, {elsewhere} elsewhere"
+        );
+        assert!(total > 0, "no review threads found to test with");
+    }
+
     /// REPO_DIR: a clone of a repository with stacked PRs (e.g. astral-sh/uv).
     #[test]
     #[ignore]

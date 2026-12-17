@@ -618,7 +618,7 @@ fn label_chip(ui: &mut egui::Ui, name: &str, hex: &str) {
 }
 
 /// "3h ago"-style age of an API timestamp relative to `now` (Unix seconds).
-fn since(ts: &str, now: i64) -> String {
+pub(crate) fn since(ts: &str, now: i64) -> String {
     match parse_utc_timestamp(ts) {
         Some(t) => age((now - t).max(0) as u64),
         None => ts.to_string(),

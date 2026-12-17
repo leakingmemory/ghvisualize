@@ -5,13 +5,19 @@ use std::collections::HashSet;
 use eframe::egui::{self, Color32, FontId, RichText, Sense, TextStyle, text::LayoutJob};
 
 use crate::diff::{Diff, FileDiff, FileStatus, LineKind};
-use crate::model::{PullRequest, RepoEntry};
+use crate::model::{PullRequest, RepoEntry, ReviewThread};
+use crate::review::{self, Placement};
 use crate::stack::StackContext;
 
 const GREEN: Color32 = Color32::from_rgb(60, 170, 80);
 const RED: Color32 = Color32::from_rgb(220, 60, 60);
 const BLUE: Color32 = Color32::from_rgb(90, 140, 220);
 const ORANGE: Color32 = Color32::from_rgb(230, 140, 40);
+const PURPLE: Color32 = Color32::from_rgb(150, 110, 230);
+/// Comment text is wrapped at this many characters.
+const COMMENT_WIDTH: usize = 100;
+/// Comment rows start under the code, past the two line-number columns.
+const COMMENT_INDENT: &str = "            ";
 
 /// One fixed-height row of the flattened diff, so only visible rows are drawn.
 #[derive(Clone, Copy)]
@@ -20,6 +26,21 @@ enum Row {
     Note(&'static str),
     Hunk(usize, usize),
     Line(usize, usize, usize),
+    /// A heading above threads on files that are not in the diff.
+    Section(&'static str),
+    /// A review thread's header (click to open or close it).
+    Thread(usize),
+    /// Author and age of a comment (click to open it on GitHub).
+    Comment(usize, usize),
+    /// One wrapped line of a comment's text.
+    Body(usize, usize, usize),
+}
+
+/// What a click on a row asks for.
+enum Click {
+    ToggleFile(usize),
+    ToggleThread(usize),
+    OpenUrl(String),
 }
 
 pub struct DiffWindow {
@@ -39,6 +60,14 @@ pub struct DiffWindow {
     rows: Vec<Row>,
     /// Row to scroll to on the next frame.
     scroll_to: Option<usize>,
+    /// Review comment threads; None while loading.
+    threads: Option<Result<Vec<ReviewThread>, String>>,
+    /// Each thread's comments, wrapped into lines.
+    wrapped: Vec<Vec<Vec<String>>>,
+    /// Threads shown open (unresolved, current ones start open).
+    open_threads: HashSet<usize>,
+    placement: Placement,
+    show_comments: bool,
 }
 
 pub enum DiffAction {
@@ -60,7 +89,31 @@ impl DiffWindow {
             collapsed: HashSet::new(),
             rows: Vec::new(),
             scroll_to: None,
+            threads: None,
+            wrapped: Vec::new(),
+            open_threads: HashSet::new(),
+            placement: Placement::default(),
+            show_comments: true,
         }
+    }
+
+    pub fn set_threads(&mut self, result: Result<Vec<ReviewThread>, String>) {
+        if let Ok(threads) = &result {
+            self.wrapped = threads
+                .iter()
+                .map(|t| {
+                    t.comments
+                        .iter()
+                        .map(|c| review::wrap(&c.body, COMMENT_WIDTH))
+                        .collect()
+                })
+                .collect();
+            self.open_threads = (0..threads.len())
+                .filter(|&i| !threads[i].is_resolved && !threads[i].is_outdated)
+                .collect();
+        }
+        self.threads = Some(result);
+        self.rebuild_rows();
     }
 
     pub fn key(&self) -> String {
@@ -81,27 +134,63 @@ impl DiffWindow {
     fn rebuild_rows(&mut self) {
         self.rows.clear();
         let Some(Ok(diff)) = &self.diff else { return };
+        let threads: &[ReviewThread] = match &self.threads {
+            Some(Ok(t)) if self.show_comments => t,
+            _ => &[],
+        };
+        self.placement = review::place(diff, threads, self.whole_stack);
+        let (placement, wrapped, open) = (&self.placement, &self.wrapped, &self.open_threads);
+        let rows = &mut self.rows;
+        let push_thread = |rows: &mut Vec<Row>, ti: usize| {
+            rows.push(Row::Thread(ti));
+            if open.contains(&ti) {
+                for (ci, lines) in wrapped[ti].iter().enumerate() {
+                    rows.push(Row::Comment(ti, ci));
+                    rows.extend((0..lines.len()).map(|li| Row::Body(ti, ci, li)));
+                }
+            }
+        };
+        if !placement.elsewhere.is_empty() {
+            rows.push(Row::Section("Comments on files that are not in this diff"));
+            for &ti in &placement.elsewhere {
+                push_thread(rows, ti);
+            }
+        }
         for (fi, f) in diff.files.iter().enumerate() {
-            self.rows.push(Row::File(fi));
+            rows.push(Row::File(fi));
             if self.collapsed.contains(&fi) {
                 continue;
             }
+            for &ti in placement.at_file.get(&fi).into_iter().flatten() {
+                push_thread(rows, ti);
+            }
             if f.binary {
-                self.rows.push(Row::Note("Binary file not shown"));
+                rows.push(Row::Note("Binary file not shown"));
             } else if f.hunks.is_empty() {
                 let note = match (f.status, &f.mode_change) {
                     (FileStatus::Renamed, _) => "Renamed without changes",
                     (_, Some(_)) => "File mode changed",
                     _ => "No content changes",
                 };
-                self.rows.push(Row::Note(note));
+                rows.push(Row::Note(note));
             }
             for (hi, h) in f.hunks.iter().enumerate() {
-                self.rows.push(Row::Hunk(fi, hi));
-                self.rows
-                    .extend((0..h.lines.len()).map(|li| Row::Line(fi, hi, li)));
+                rows.push(Row::Hunk(fi, hi));
+                for li in 0..h.lines.len() {
+                    rows.push(Row::Line(fi, hi, li));
+                    for &ti in placement.at_line.get(&(fi, hi, li)).into_iter().flatten() {
+                        push_thread(rows, ti);
+                    }
+                }
             }
         }
+    }
+
+    fn toggle_thread(&mut self, ti: usize) {
+        if !self.open_threads.remove(&ti) {
+            self.open_threads.insert(ti);
+        }
+        self.rebuild_rows();
     }
 
     fn toggle(&mut self, fi: usize) {
@@ -242,6 +331,29 @@ impl DiffWindow {
             if self.loading {
                 ui.spinner();
             }
+            ui.separator();
+            match &self.threads {
+                None => {
+                    ui.weak("loading comments…");
+                }
+                Some(Err(e)) => {
+                    ui.colored_label(RED, "comments unavailable")
+                        .on_hover_text(e.as_str());
+                }
+                Some(Ok(t)) => {
+                    let open = t.iter().filter(|t| !t.is_resolved).count();
+                    if ui
+                        .checkbox(
+                            &mut self.show_comments,
+                            format!("💬 {} threads ({open} unresolved)", t.len()),
+                        )
+                        .on_hover_text("Show review comments in the diff")
+                        .changed()
+                    {
+                        self.rebuild_rows();
+                    }
+                }
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.hyperlink_to("Open on GitHub", format!("{}/files", self.pr.url));
             });
@@ -269,6 +381,10 @@ impl DiffWindow {
                         if r.clicked() {
                             jump = Some(fi);
                         }
+                        let n = self.placement.count_in_file(fi);
+                        if n > 0 {
+                            ui.colored_label(PURPLE, format!("💬{n}"));
+                        }
                     });
                 }
             });
@@ -288,18 +404,34 @@ impl DiffWindow {
         if let Some(r) = self.scroll_to.take() {
             area = area.vertical_scroll_offset(r as f32 * (row_h + spacing));
         }
-        let mut toggle = None;
+        let mut click = None;
+        let threads: &[ReviewThread] = match &self.threads {
+            Some(Ok(t)) => t,
+            _ => &[],
+        };
+        let pc = PaintCtx {
+            diff,
+            collapsed: &self.collapsed,
+            threads,
+            wrapped: &self.wrapped,
+            open_threads: &self.open_threads,
+            placement: &self.placement,
+            row_h,
+            font: &font,
+        };
         let rows = &self.rows;
-        let collapsed = &self.collapsed;
         area.show_rows(ui, row_h, rows.len(), |ui, range| {
             for row in &rows[range] {
-                if let Some(fi) = paint_row(ui, diff, collapsed, *row, row_h, &font) {
-                    toggle = Some(fi);
+                if let Some(c) = paint_row(ui, &pc, *row) {
+                    click = Some(c);
                 }
             }
         });
-        if let Some(fi) = toggle {
-            self.toggle(fi);
+        match click {
+            Some(Click::ToggleFile(fi)) => self.toggle(fi),
+            Some(Click::ToggleThread(ti)) => self.toggle_thread(ti),
+            Some(Click::OpenUrl(url)) => ui.ctx().open_url(egui::OpenUrl::new_tab(url)),
+            None => {}
         }
     }
 }
@@ -328,15 +460,50 @@ fn file_title(f: &FileDiff) -> String {
     s
 }
 
-/// Draw one row; returns the file index when a file header was clicked.
-fn paint_row(
-    ui: &mut egui::Ui,
-    diff: &Diff,
-    collapsed: &HashSet<usize>,
-    row: Row,
+/// Everything `paint_row` needs besides the row.
+struct PaintCtx<'a> {
+    diff: &'a Diff,
+    collapsed: &'a HashSet<usize>,
+    threads: &'a [ReviewThread],
+    wrapped: &'a [Vec<Vec<String>>],
+    open_threads: &'a HashSet<usize>,
+    placement: &'a Placement,
     row_h: f32,
-    font: &FontId,
-) -> Option<usize> {
+    font: &'a FontId,
+}
+
+/// How a thread header describes where the thread is.
+fn thread_where(t: &ReviewThread, placed_on_line: bool, show_path: bool) -> String {
+    let mut parts = Vec::new();
+    if show_path {
+        parts.push(t.path.clone());
+    }
+    if t.file_level {
+        parts.push("on the file".to_string());
+    } else if let Some(l) = t.line {
+        let side = if t.left_side { "old " } else { "" };
+        let range = match t.start_line {
+            Some(s) if s != l => format!("{side}lines {s}–{l}"),
+            _ => format!("{side}line {l}"),
+        };
+        if placed_on_line {
+            parts.push(range);
+        } else {
+            parts.push(format!("{range}, not in this diff"));
+        }
+    }
+    if t.is_outdated {
+        parts.push("outdated".to_string());
+    }
+    if t.is_resolved {
+        parts.push("resolved".to_string());
+    }
+    parts.join(" · ")
+}
+
+/// Draw one row; returns what a click on it asks for.
+fn paint_row(ui: &mut egui::Ui, pc: &PaintCtx, row: Row) -> Option<Click> {
+    let (diff, collapsed, row_h, font) = (pc.diff, pc.collapsed, pc.row_h, pc.font);
     let visuals = ui.visuals().clone();
     let text_color = visuals.text_color();
     let weak = visuals.weak_text_color();
@@ -364,7 +531,68 @@ fn paint_row(
             add(&mut job, &file_title(f), visuals.strong_text_color());
             add(&mut job, &format!("  +{}", f.additions()), GREEN);
             add(&mut job, &format!(" −{}", f.deletions()), RED);
+            let n = pc.placement.count_in_file(fi);
+            if n > 0 {
+                add(&mut job, &format!("  💬{n}"), PURPLE);
+            }
             (Some(visuals.widgets.inactive.bg_fill), Sense::click())
+        }
+        Row::Section(title) => {
+            add(&mut job, title, visuals.strong_text_color());
+            (Some(visuals.widgets.inactive.bg_fill), Sense::hover())
+        }
+        Row::Thread(ti) => {
+            let t = &pc.threads[ti];
+            let arrow = if pc.open_threads.contains(&ti) {
+                "▼"
+            } else {
+                "▶"
+            };
+            let on_line = pc.placement.at_line.values().any(|v| v.contains(&ti));
+            let show_path = pc.placement.elsewhere.contains(&ti);
+            let n = t.comments.len();
+            let who = t.comments.first().map(|c| c.author.as_str()).unwrap_or("");
+            add(&mut job, COMMENT_INDENT, weak);
+            add(
+                &mut job,
+                &format!(
+                    "{arrow} 💬 {who}{} ",
+                    if n > 1 {
+                        format!(" +{} more", n - 1)
+                    } else {
+                        String::new()
+                    }
+                ),
+                if t.is_resolved || t.is_outdated {
+                    weak
+                } else {
+                    PURPLE
+                },
+            );
+            add(&mut job, &thread_where(t, on_line, show_path), weak);
+            (Some(tint(PURPLE)), Sense::click())
+        }
+        Row::Comment(ti, ci) => {
+            let c = &pc.threads[ti].comments[ci];
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            add(&mut job, COMMENT_INDENT, weak);
+            add(&mut job, "│ ", PURPLE);
+            add(&mut job, &c.author, visuals.strong_text_color());
+            add(
+                &mut job,
+                &format!("  {}", crate::pr_dialog::since(&c.created_at, now)),
+                weak,
+            );
+            (Some(tint(PURPLE)), Sense::click())
+        }
+        Row::Body(ti, ci, li) => {
+            add(&mut job, COMMENT_INDENT, weak);
+            add(&mut job, "│ ", PURPLE);
+            add(&mut job, &pc.wrapped[ti][ci][li], text_color);
+            (Some(tint(PURPLE)), Sense::hover())
         }
         Row::Note(note) => {
             add(&mut job, &format!("    {note}"), weak);
@@ -414,12 +642,23 @@ fn paint_row(
     let pos = egui::pos2(rect.left() + 4.0, rect.center().y - galley.size().y / 2.0);
     ui.painter().galley(pos, galley, text_color);
 
+    let clickable = matches!(row, Row::File(_) | Row::Thread(_) | Row::Comment(..));
+    if !clickable {
+        return None;
+    }
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let response = match row {
+        Row::Comment(..) => response.on_hover_text("Open this comment on GitHub"),
+        Row::Thread(_) => response.on_hover_text("Show or hide this thread"),
+        _ => response,
+    };
+    if !response.clicked() {
+        return None;
+    }
     match row {
-        Row::File(fi) if response.clicked() => Some(fi),
-        Row::File(_) => {
-            response.on_hover_cursor(egui::CursorIcon::PointingHand);
-            None
-        }
+        Row::File(fi) => Some(Click::ToggleFile(fi)),
+        Row::Thread(ti) => Some(Click::ToggleThread(ti)),
+        Row::Comment(ti, ci) => Some(Click::OpenUrl(pc.threads[ti].comments[ci].url.clone())),
         _ => None,
     }
 }

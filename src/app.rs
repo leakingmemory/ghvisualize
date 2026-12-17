@@ -28,6 +28,8 @@ enum Msg {
     /// Parsed diff for the diff window with this key (see `diff_key`).
     /// The note says where the diff came from when not from GitHub.
     PullRequestDiff(String, Result<(crate::diff::Diff, Option<String>), String>),
+    /// Review comment threads for the diff window with this key.
+    ReviewThreads(String, Result<Vec<crate::model::ReviewThread>, String>),
 }
 
 const ADD_SHORTCUT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::O);
@@ -163,6 +165,11 @@ impl App {
                     self.statuses.insert(key, status);
                 }
                 Msg::PickerClosed => self.picker_open = false,
+                Msg::ReviewThreads(key, result) => {
+                    if let Some(w) = self.diff_windows.iter_mut().find(|w| w.key() == key) {
+                        w.set_threads(result);
+                    }
+                }
                 Msg::PullRequestDiff(key, result) => {
                     if let Some(w) = self.diff_windows.iter_mut().find(|w| w.key() == key) {
                         w.set_result(result);
@@ -335,7 +342,12 @@ impl App {
             let result = result
                 .map(|(text, note)| (crate::diff::parse(&text), note))
                 .map_err(|e| format!("{e:#}"));
-            let _ = tx.send(Msg::PullRequestDiff(key, result));
+            let _ = tx.send(Msg::PullRequestDiff(key.clone(), result));
+            ctx.request_repaint();
+            // Comments come after the diff, so the diff shows up first.
+            let threads =
+                backend::fetch_review_threads(&repo, pr.number).map_err(|e| format!("{e:#}"));
+            let _ = tx.send(Msg::ReviewThreads(key, threads));
             ctx.request_repaint();
         });
     }
