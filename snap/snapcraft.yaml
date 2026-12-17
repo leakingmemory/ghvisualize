@@ -11,12 +11,15 @@ description: |
   alerts, and the state of the local clone (branch, uncommitted files,
   ahead/behind).
 
-  Data is collected with the bundled gh and git command line tools. To use
-  your existing gh login, connect these interfaces:
+  Data is collected with the bundled gh and git command line tools. The
+  snap keeps its own gh login. Sign in once, storing the token in your
+  keyring:
 
-    sudo snap connect ghvisualize:gh-config
     sudo snap connect ghvisualize:password-manager-service
-    sudo snap connect ghvisualize:ssh-keys   # only for "git fetch" over ssh
+    ghvisualize.gh auth login
+
+  Add --hostname <host> for GitHub Enterprise. git fetches over HTTPS with
+  that login, also for clones whose remote uses ssh.
 
 contact:
   - sigsegv@radiotube.org
@@ -33,30 +36,31 @@ icon: assets/logo.svg
 grade: stable
 confinement: strict
 
-plugs:
-  gh-config:
-    interface: personal-files
-    read:
-      - $HOME/.config/gh
-
 apps:
   ghvisualize:
     command: bin/ghvisualize
     desktop: usr/share/applications/ghvisualize.desktop
     extensions: [gnome]
-    environment:
-      # Use the user's real gh login instead of the snap's $HOME.
-      GH_CONFIG_DIR: $SNAP_REAL_HOME/.config/gh
-      GH_NO_UPDATE_NOTIFIER: '1'
-      # git is staged from the archive; point it at its helpers in the snap.
-      GIT_EXEC_PATH: $SNAP/usr/lib/git-core
     plugs:
       - home
       - removable-media
       - network
-      - gh-config
       - password-manager-service
-      - ssh-keys
+  # The bundled gh, for "ghvisualize.gh auth login" and friends.
+  gh:
+    command: usr/bin/gh
+    plugs:
+      - network
+      - password-manager-service
+
+environment:
+  # gh keeps its login in the snap's own $HOME: reading ~/.config/gh would
+  # need the personal-files interface, which the store holds for review.
+  GH_NO_UPDATE_NOTIFIER: '1'
+  # No terminal to ask for credentials on; fail instead.
+  GIT_TERMINAL_PROMPT: '0'
+  # git is staged from the archive; point it at its helpers in the snap.
+  GIT_EXEC_PATH: $SNAP/usr/lib/git-core
 
 parts:
   ghvisualize:
@@ -83,4 +87,3 @@ parts:
     stage-packages:
       - gh
       - git
-      - openssh-client

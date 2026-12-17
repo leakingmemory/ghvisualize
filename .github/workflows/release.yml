@@ -161,7 +161,21 @@ jobs:
       - name: Upload snap to the edge channel
         env:
           SNAPCRAFT_STORE_CREDENTIALS: ${{ secrets.SNAPCRAFT_LOGIN }}
-        run: snapcraft upload snap/*.snap --release=edge
+        # A store hold for manual review is not a failed upload: the revision
+        # is in the store and is released to edge once approved, so warn and
+        # carry on with the GitHub release.
+        run: |
+          set +e
+          snapcraft upload snap/*.snap --release=edge 2>&1 | tee upload.log
+          status=${PIPESTATUS[0]}
+          set -e
+          if [ "$status" -ne 0 ]; then
+            if grep -q "will need manual review" upload.log; then
+              echo "::warning title=Snap held for review::The Snap Store holds this revision for manual review; it reaches edge once approved."
+            else
+              exit "$status"
+            fi
+          fi
 
       - name: Create tag and GitHub release
         uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5

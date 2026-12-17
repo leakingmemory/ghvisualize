@@ -65,6 +65,29 @@ fn git() -> Command {
     host_cmd("git", &[])
 }
 
+/// True when running as a strictly confined snap.
+fn in_snap() -> bool {
+    std::env::var_os("SNAP").is_some()
+}
+
+/// The `-c` options for git commands that talk to `host`. The snap cannot
+/// read the user's ssh keys or git configuration, so there git fetches over
+/// HTTPS, rewriting ssh remotes for `host`, with gh's login as credentials.
+fn remote_config(host: &str) -> Vec<String> {
+    if !in_snap() {
+        return Vec::new();
+    }
+    let https = format!("url.https://{host}/.insteadOf");
+    [
+        "credential.helper=!gh auth git-credential".to_string(),
+        format!("{https}=git@{host}:"),
+        format!("{https}=ssh://git@{host}/"),
+    ]
+    .into_iter()
+    .flat_map(|c| ["-c".to_string(), c])
+    .collect()
+}
+
 fn gh_json(host: &str, args: &[&str]) -> Result<Value> {
     let mut c = gh(host);
     c.args(args);
@@ -517,7 +540,7 @@ fn local_diff(
         let remote = find_remote(repo)?;
         let head_ref = format!("refs/pull/{}/head", pr.number);
         let base_ref = format!("refs/heads/{base_ref}");
-        run(git().args([
+        run(git().args(remote_config(&repo.host)).args([
             "-C",
             path,
             "fetch",
@@ -886,8 +909,11 @@ fn fetch_local(path: &str) -> Section<LocalSummary> {
 }
 
 /// Optionally `git fetch` the local clone so ahead/behind is up to date.
-pub fn git_fetch(path: &str) -> Result<()> {
-    run(git().args(["-C", path, "fetch", "--quiet"])).map(|_| ())
+pub fn git_fetch(path: &str, host: &str) -> Result<()> {
+    run(git()
+        .args(remote_config(host))
+        .args(["-C", path, "fetch", "--quiet"]))
+    .map(|_| ())
 }
 
 /// Collect everything for one repository. Blocking; call from a worker thread.
@@ -907,7 +933,7 @@ pub fn fetch_status(stored: &RepoEntry, fetch_local_clone: bool) -> RepoStatus {
             Some(e) => Err(e),
             None => {
                 let fetch_err = if fetch_local_clone {
-                    git_fetch(&repo.path).err()
+                    git_fetch(&repo.path, &repo.host).err()
                 } else {
                     None
                 };
