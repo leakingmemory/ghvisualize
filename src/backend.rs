@@ -148,14 +148,31 @@ pub fn resolve_clone(dir: &Path) -> Result<RepoEntry> {
     })
 }
 
+/// Counts, plus the first page of open pull requests for the breakdown by
+/// author and review state. `$q` searches for pull requests in the
+/// repository that request a review from the viewer.
 const SUMMARY_QUERY: &str = r#"
-query($owner: String!, $name: String!) {
+query($owner: String!, $name: String!, $q: String!) {
+  viewer { login }
+  forViewer: search(query: $q, type: ISSUE, first: 0) { issueCount }
   repository(owner: $owner, name: $name) {
     issues(states: OPEN) { totalCount }
     unassigned: issues(states: OPEN, filterBy: {assignee: null}) { totalCount }
     pullRequests(states: OPEN, first: 100) {
       totalCount
-      nodes { isDraft reviewDecision }
+      pageInfo { hasNextPage endCursor }
+      nodes { isDraft reviewDecision author { __typename login } }
+    }
+  }
+}"#;
+
+/// The further pages of open pull requests for the summary.
+const SUMMARY_PRS_QUERY: &str = r#"
+query($owner: String!, $name: String!, $cursor: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequests(states: OPEN, first: 100, after: $cursor) {
+      pageInfo { hasNextPage endCursor }
+      nodes { isDraft reviewDecision author { __typename login } }
     }
   }
 }"#;
@@ -172,6 +189,7 @@ query($owner: String!, $name: String!, $cursor: String) {
 
 const PULL_REQUESTS_QUERY: &str = r#"
 query($owner: String!, $name: String!, $cursor: String) {
+  viewer { login }
   repository(owner: $owner, name: $name) {
     mergeCommitAllowed squashMergeAllowed rebaseMergeAllowed autoMergeAllowed
     viewerPermission viewerDefaultMergeMethod
@@ -182,7 +200,7 @@ query($owner: String!, $name: String!, $cursor: String) {
         id number title url isDraft reviewDecision mergeable
         mergeStateStatus viewerCanUpdateBranch
         autoMergeRequest { mergeMethod enabledBy { login } }
-        author { login }
+        author { __typename login }
         headRefName baseRefName headRefOid baseRefOid isCrossRepository
         createdAt updatedAt
         additions deletions changedFiles
@@ -227,40 +245,24 @@ const MAX_PULL_REQUESTS: usize = 1000;
 const PR_PAGE_SIZE: usize = 25;
 
 fn graphql(repo: &RepoEntry, query: &str, cursor: Option<&str>) -> Result<Value> {
-    let q = format!("query={query}");
-    let o = format!("owner={}", repo.owner);
-    let n = format!("name={}", repo.name);
-    let mut args = vec![
-        "api",
-        "graphql",
-        "--hostname",
-        &repo.host,
-        "-f",
-        &q,
-        // -f, not -F: -F would turn names like "2048" or "true" into numbers/booleans.
-        "-f",
-        &o,
-        "-f",
-        &n,
-    ];
-    let c;
+    let mut vars = vec![("owner", repo.owner.as_str()), ("name", repo.name.as_str())];
     if let Some(cur) = cursor {
-        c = format!("cursor={cur}");
-        args.extend(["-f", &c]);
+        vars.push(("cursor", cur));
     }
-    let v = gh_json(&repo.host, &args)?;
-    if let Some(errs) = v
-        .get("errors")
-        .and_then(|e| e.as_array())
-        .filter(|e| !e.is_empty())
-    {
-        bail!("{}", errs[0]["message"].as_str().unwrap_or("GraphQL error"));
-    }
-    Ok(v)
+    graphql_vars(&repo.host, query, &vars)
 }
 
 fn fetch_issues_and_prs(repo: &RepoEntry) -> (Section<IssueSummary>, Section<PrSummary>) {
-    let v = match graphql(repo, SUMMARY_QUERY, None) {
+    let q = format!(
+        "repo:{}/{} is:pr is:open review-requested:@me",
+        repo.owner, repo.name
+    );
+    let vars = [
+        ("owner", repo.owner.as_str()),
+        ("name", repo.name.as_str()),
+        ("q", q.as_str()),
+    ];
+    let v = match graphql_vars(&repo.host, SUMMARY_QUERY, &vars) {
         Ok(v) => v,
         Err(e) => {
             let e = e.to_string();
@@ -273,11 +275,55 @@ fn fetch_issues_and_prs(repo: &RepoEntry) -> (Section<IssueSummary>, Section<PrS
         open: count(&r["issues"]),
         unassigned: count(&r["unassigned"]),
     };
+    let viewer = v["data"]["viewer"]["login"].as_str().unwrap_or("");
     let mut prs = PrSummary {
         open: count(&r["pullRequests"]),
+        for_viewer: v["data"]["forViewer"]["issueCount"].as_u64().unwrap_or(0) as u32,
+        complete: true,
         ..Default::default()
     };
-    for n in r["pullRequests"]["nodes"].as_array().into_iter().flatten() {
+    let mut page = r["pullRequests"].clone();
+    loop {
+        add_to_summary(&mut prs, &page, viewer);
+        let info = &page["pageInfo"];
+        let Some(cursor) = info["endCursor"]
+            .as_str()
+            .filter(|_| info["hasNextPage"].as_bool() == Some(true))
+        else {
+            break;
+        };
+        match graphql(repo, SUMMARY_PRS_QUERY, Some(cursor)) {
+            Ok(v) => page = v["data"]["repository"]["pullRequests"].clone(),
+            // Keep the counts so far rather than losing the whole column.
+            Err(_) => {
+                prs.complete = false;
+                break;
+            }
+        }
+    }
+    (Ok(issues), Ok(prs))
+}
+
+/// Who opened a pull request, from its `author { __typename login }`.
+pub fn author_kind(author: &Value, viewer: &str) -> AuthorKind {
+    let login = author["login"].as_str().unwrap_or("");
+    if author["__typename"].as_str() == Some("Bot") || login.ends_with("[bot]") {
+        AuthorKind::Bot
+    } else if !viewer.is_empty() && login.eq_ignore_ascii_case(viewer) {
+        AuthorKind::Viewer
+    } else {
+        AuthorKind::Other
+    }
+}
+
+fn add_to_summary(prs: &mut PrSummary, page: &Value, viewer: &str) {
+    for n in page["nodes"].as_array().into_iter().flatten() {
+        let kind = author_kind(&n["author"], viewer);
+        match kind {
+            AuthorKind::Viewer => prs.mine += 1,
+            AuthorKind::Other => prs.others += 1,
+            AuthorKind::Bot => prs.bots += 1,
+        }
         if n["isDraft"].as_bool().unwrap_or(false) {
             prs.draft += 1;
             continue;
@@ -285,11 +331,15 @@ fn fetch_issues_and_prs(repo: &RepoEntry) -> (Section<IssueSummary>, Section<PrS
         match n["reviewDecision"].as_str() {
             Some("APPROVED") => prs.approved += 1,
             Some("CHANGES_REQUESTED") => prs.changes_requested += 1,
-            Some("REVIEW_REQUIRED") => prs.review_required += 1,
+            Some("REVIEW_REQUIRED") => {
+                prs.review_required += 1;
+                if kind == AuthorKind::Other {
+                    prs.others_review_required += 1;
+                }
+            }
             _ => {}
         }
     }
-    (Ok(issues), Ok(prs))
 }
 
 /// Fetch the open pull requests of a repository, most recently updated first.
@@ -329,7 +379,12 @@ pub fn fetch_pull_requests_paged(
             bail!("repository not found or not accessible");
         }
         list.merge = parse_merge_settings(r);
-        list.prs.extend(parse_pull_requests(&conn["nodes"]));
+        list.viewer = v["data"]["viewer"]["login"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        list.prs
+            .extend(parse_pull_requests(&conn["nodes"], &list.viewer));
         let page = &conn["pageInfo"];
         if page["hasNextPage"].as_bool() == Some(true) && list.prs.len() < MAX_PULL_REQUESTS {
             cursor = page["endCursor"].as_str().map(String::from);
@@ -694,7 +749,7 @@ pub fn run_merge_op(repo: &RepoEntry, op: &MergeOp) -> Result<String> {
             if method.has_message() && !body.is_empty() {
                 vars.push(("body", body));
             }
-            graphql_mutation(
+            graphql_vars(
                 &repo.host,
                 r#"mutation($id: ID!, $oid: GitObjectID!, $method: PullRequestMergeMethod!,
                             $headline: String, $body: String) {
@@ -711,7 +766,7 @@ pub fn run_merge_op(repo: &RepoEntry, op: &MergeOp) -> Result<String> {
             ))
         }
         MergeOp::DisableAutoMerge { number, pr_id } => {
-            graphql_mutation(
+            graphql_vars(
                 &repo.host,
                 r#"mutation($id: ID!) {
                   disablePullRequestAutoMerge(input: {pullRequestId: $id}) {
@@ -727,7 +782,10 @@ pub fn run_merge_op(repo: &RepoEntry, op: &MergeOp) -> Result<String> {
 
 /// Run a GraphQL mutation with string variables (passed with -f, so values are
 /// never reinterpreted as numbers or booleans).
-fn graphql_mutation(host: &str, query: &str, vars: &[(&str, &str)]) -> Result<Value> {
+/// Run a GraphQL query or mutation with string variables. They are passed
+/// with -f, not -F: -F would turn names like "2048" or "true" into numbers or
+/// booleans.
+fn graphql_vars(host: &str, query: &str, vars: &[(&str, &str)]) -> Result<Value> {
     let q = format!("query={query}");
     let pairs: Vec<String> = vars.iter().map(|(k, v)| format!("{k}={v}")).collect();
     let mut args = vec!["api", "graphql", "--hostname", host, "-f", &q];
@@ -741,7 +799,7 @@ fn graphql_mutation(host: &str, query: &str, vars: &[(&str, &str)]) -> Result<Va
     Ok(v)
 }
 
-fn parse_pull_requests(nodes: &Value) -> Vec<PullRequest> {
+fn parse_pull_requests(nodes: &Value, viewer: &str) -> Vec<PullRequest> {
     let s = |v: &Value| v.as_str().unwrap_or_default().to_string();
     let n = |v: &Value| v.as_u64().unwrap_or(0) as u32;
     nodes
@@ -768,6 +826,7 @@ fn parse_pull_requests(nodes: &Value) -> Vec<PullRequest> {
             url: s(&p["url"]),
             // Deleted accounts come back as a null author.
             author: p["author"]["login"].as_str().unwrap_or("ghost").to_string(),
+            author_kind: author_kind(&p["author"], viewer),
             is_draft: p["isDraft"].as_bool().unwrap_or(false),
             review_decision: p["reviewDecision"].as_str().map(String::from),
             mergeable: s(&p["mergeable"]),
@@ -968,7 +1027,7 @@ mod tests {
         let nodes: Value = serde_json::from_str(
             r#"[{"number": 7, "title": "Fix it", "url": "https://github.com/o/r/pull/7",
                  "isDraft": false, "reviewDecision": "APPROVED", "mergeable": "MERGEABLE",
-                 "author": {"login": "alice"}, "headRefName": "fix", "baseRefName": "master",
+                 "author": {"__typename": "User", "login": "alice"}, "headRefName": "fix", "baseRefName": "master",
                  "createdAt": "2026-12-01T10:00:00Z", "updatedAt": "2026-12-02T10:00:00Z",
                  "additions": 10, "deletions": 2, "changedFiles": 3,
                  "comments": {"totalCount": 4},
@@ -978,12 +1037,16 @@ mod tests {
                  "commits": {"nodes": [{"commit": {"statusCheckRollup": {"state": "FAILURE"}}}]}},
                 {"number": 8, "title": "Draft", "url": "u", "isDraft": true,
                  "reviewDecision": null, "author": null,
-                 "commits": {"nodes": [{"commit": {"statusCheckRollup": null}}]}}]"#,
+                 "commits": {"nodes": [{"commit": {"statusCheckRollup": null}}]}},
+                {"number": 9, "author": {"__typename": "Bot", "login": "dependabot"}}]"#,
         )
         .unwrap();
-        let prs = parse_pull_requests(&nodes);
-        assert_eq!(prs.len(), 2);
+        let prs = parse_pull_requests(&nodes, "Alice");
+        assert_eq!(prs.len(), 3);
         assert_eq!(prs[0].author, "alice");
+        assert_eq!(prs[0].author_kind, AuthorKind::Viewer);
+        assert_eq!(prs[1].author_kind, AuthorKind::Other);
+        assert_eq!(prs[2].author_kind, AuthorKind::Bot);
         assert_eq!(prs[0].review_decision.as_deref(), Some("APPROVED"));
         assert_eq!(prs[0].labels, vec![("bug".into(), "d73a4a".into())]);
         assert_eq!(prs[0].requested_reviewers, vec!["bob", "core"]);
@@ -991,6 +1054,32 @@ mod tests {
         assert_eq!(prs[1].author, "ghost");
         assert!(prs[1].is_draft);
         assert_eq!(prs[1].checks, None);
+    }
+
+    #[test]
+    fn summarises_pull_requests_by_author() {
+        let page: Value = serde_json::from_str(
+            r#"{"nodes": [
+                {"isDraft": false, "reviewDecision": "REVIEW_REQUIRED",
+                 "author": {"__typename": "User", "login": "me"}},
+                {"isDraft": false, "reviewDecision": "REVIEW_REQUIRED",
+                 "author": {"__typename": "User", "login": "carol"}},
+                {"isDraft": true, "reviewDecision": "REVIEW_REQUIRED",
+                 "author": {"__typename": "User", "login": "dave"}},
+                {"isDraft": false, "reviewDecision": "APPROVED", "author": null},
+                {"isDraft": false, "reviewDecision": "REVIEW_REQUIRED",
+                 "author": {"__typename": "Bot", "login": "renovate"}},
+                {"isDraft": false, "reviewDecision": null,
+                 "author": {"__typename": "User", "login": "github-actions[bot]"}}]}"#,
+        )
+        .unwrap();
+        let mut s = PrSummary::default();
+        add_to_summary(&mut s, &page, "ME");
+        assert_eq!((s.mine, s.others, s.bots), (1, 3, 2));
+        assert_eq!(s.draft, 1);
+        assert_eq!(s.approved, 1);
+        assert_eq!(s.review_required, 3);
+        assert_eq!(s.others_review_required, 1);
     }
 
     #[test]
@@ -1179,6 +1268,38 @@ mod live {
             "GitHub and local whole-stack diffs differ"
         );
         println!("local whole-stack diff matches GitHub's");
+    }
+
+    /// The summary's counts by author must match the full pull request list.
+    #[test]
+    #[ignore]
+    fn live_pr_summary() {
+        use crate::model::AuthorKind;
+        let dir = std::env::var("REPO_DIR").unwrap();
+        let r = super::resolve_clone(std::path::Path::new(&dir)).unwrap();
+        let (_, summary) = super::fetch_issues_and_prs(&r);
+        let s = summary.unwrap();
+        println!("{s:#?}");
+        let list = super::fetch_pull_requests_paged(&r, |_| {}).unwrap();
+        let count = |k| list.prs.iter().filter(|p| p.author_kind == k).count() as u32;
+        println!(
+            "viewer {:?}: list has {} PRs, {} mine, {} others, {} bots",
+            list.viewer,
+            list.prs.len(),
+            count(AuthorKind::Viewer),
+            count(AuthorKind::Other),
+            count(AuthorKind::Bot)
+        );
+        assert!(s.complete);
+        assert_eq!(s.mine + s.others + s.bots, s.open);
+        assert_eq!(
+            (s.mine, s.others, s.bots),
+            (
+                count(AuthorKind::Viewer),
+                count(AuthorKind::Other),
+                count(AuthorKind::Bot)
+            )
+        );
     }
 
     #[test]

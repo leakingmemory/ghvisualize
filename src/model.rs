@@ -80,10 +80,30 @@ pub struct IssueSummary {
 #[derive(Debug, Clone, Default)]
 pub struct PrSummary {
     pub open: u32,
+    /// Opened by the signed-in user, by other people, and by bots.
+    pub mine: u32,
+    pub others: u32,
+    pub bots: u32,
+    /// Open pull requests that request a review from the signed-in user
+    /// (directly or through a team).
+    pub for_viewer: u32,
+    /// Other people's non-draft pull requests that still need a review.
+    pub others_review_required: u32,
     pub draft: u32,
     pub approved: u32,
     pub changes_requested: u32,
     pub review_required: u32,
+    /// False when some pages could not be loaded; the counts are partial.
+    pub complete: bool,
+}
+
+/// Who opened a pull request, relative to the signed-in user.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum AuthorKind {
+    Viewer,
+    #[default]
+    Other,
+    Bot,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -116,6 +136,7 @@ pub struct PullRequest {
     pub title: String,
     pub url: String,
     pub author: String,
+    pub author_kind: AuthorKind,
     pub is_draft: bool,
     /// APPROVED, CHANGES_REQUESTED, REVIEW_REQUIRED, or None if no review is required.
     pub review_decision: Option<String>,
@@ -155,6 +176,8 @@ pub struct PullRequest {
 pub struct PullRequestList {
     pub prs: Vec<PullRequest>,
     pub merge: crate::merge::MergeSettings,
+    /// The signed-in user's login on this host.
+    pub viewer: String,
 }
 
 /// A review comment thread attached to a pull request's diff.

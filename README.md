@@ -26,16 +26,24 @@ Other menu items: **File → Refresh all** (F5), **File → Quit** (Ctrl+Q), and
 | Column        | Source                                                           |
 |---------------|------------------------------------------------------------------|
 | Issues        | GraphQL open issues (plus the unassigned count)                  |
-| Pull requests | GraphQL open PRs: draft / approved / changes requested / awaiting review |
+| Pull requests | GraphQL open PRs by author: other people's, yours, bots'; plus a search for those requesting your review |
 | Dependabot    | GraphQL `vulnerabilityAlerts`, by severity                       |
 | Code scanning | REST `code-scanning/alerts?state=open`, by severity              |
 | Secrets       | REST `secret-scanning/alerts?state=open`                         |
 | Local clone   | `git status --porcelain=v2 --branch` (optionally after `git fetch`) |
 
+The pull request column splits the open PRs by who opened them: other
+people (in bold), you, and bots (GitHub Apps such as Dependabot and Renovate,
+or `[bot]` accounts). An orange "N for you" counts the PRs that request your
+review, directly or through a team, and opens them on GitHub. Hover the
+total for the draft / approved / changes requested / awaiting review split.
+
 Click the pull request count to open a window listing the repo's open pull
 requests: title and labels, author, review state and requested reviewers, CI
-status, merge conflicts, branch, size and last update, with a filter and a
-"hide drafts" toggle. Click a PR's title to see its diff in the program: a file
+status, merge conflicts, branch, size and last update, with a filter, an
+author choice (everyone, other people, mine, bots) and a "hide drafts"
+toggle. Clicking "others", "mine" or "bots" in the overview opens the window
+with that author choice. Click a PR's title to see its diff in the program: a file
 list (click to jump), collapsible files with old/new line numbers, and added and
 removed lines highlighted. Review comment threads appear right below the
 line they were made on (unresolved ones open, resolved and outdated ones

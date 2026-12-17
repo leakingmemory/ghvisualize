@@ -7,13 +7,51 @@ use egui_extras::{Column, TableBuilder};
 
 use crate::merge::{MergeOp, MergeSettings, Readiness, readiness};
 use crate::merge_dialog::{MergeModal, ModalKind, ModalOutcome, StackNotes};
-use crate::model::{PullRequest, PullRequestList, RepoEntry, parse_utc_timestamp};
+use crate::model::{AuthorKind, PullRequest, PullRequestList, RepoEntry, parse_utc_timestamp};
 use crate::stack::{self, StackContext, StackInfo};
 
 const RED: Color32 = Color32::from_rgb(220, 60, 60);
 const ORANGE: Color32 = Color32::from_rgb(230, 140, 40);
 const YELLOW: Color32 = Color32::from_rgb(200, 180, 40);
 const GREEN: Color32 = Color32::from_rgb(60, 170, 80);
+
+/// Whose pull requests the window shows.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum AuthorFilter {
+    #[default]
+    All,
+    /// Other people's: not the signed-in user's and not bots'.
+    Others,
+    Mine,
+    Bots,
+}
+
+impl AuthorFilter {
+    const ALL: [AuthorFilter; 4] = [
+        AuthorFilter::All,
+        AuthorFilter::Others,
+        AuthorFilter::Mine,
+        AuthorFilter::Bots,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            AuthorFilter::All => "Everyone",
+            AuthorFilter::Others => "Other people",
+            AuthorFilter::Mine => "Mine",
+            AuthorFilter::Bots => "Bots",
+        }
+    }
+
+    fn matches(self, kind: AuthorKind) -> bool {
+        match self {
+            AuthorFilter::All => true,
+            AuthorFilter::Others => kind == AuthorKind::Other,
+            AuthorFilter::Mine => kind == AuthorKind::Viewer,
+            AuthorFilter::Bots => kind == AuthorKind::Bot,
+        }
+    }
+}
 
 pub struct PrDialog {
     pub repo: RepoEntry,
@@ -27,6 +65,7 @@ pub struct PrDialog {
     partial: bool,
     fetched_at: Option<SystemTime>,
     filter: String,
+    pub authors: AuthorFilter,
     hide_drafts: bool,
     /// Stack position of each PR in `prs`.
     stacks: Vec<StackInfo>,
@@ -71,6 +110,7 @@ impl PrDialog {
             partial: false,
             fetched_at: None,
             filter: String::new(),
+            authors: AuthorFilter::All,
             hide_drafts: false,
             stacks: Vec::new(),
             group_stacks: true,
@@ -129,6 +169,9 @@ impl PrDialog {
         if self.hide_drafts && pr.is_draft {
             return false;
         }
+        if !self.authors.matches(pr.author_kind) {
+            return false;
+        }
         if self.stacks_only && !stack.is_stacked() {
             return false;
         }
@@ -161,6 +204,15 @@ impl PrDialog {
                             .hint_text("title, author, branch, label or #number")
                             .desired_width(260.0),
                     );
+                    egui::ComboBox::from_id_salt(("authors", &key))
+                        .selected_text(self.authors.label())
+                        .show_ui(ui, |ui| {
+                            for a in AuthorFilter::ALL {
+                                ui.selectable_value(&mut self.authors, a, a.label());
+                            }
+                        })
+                        .response
+                        .on_hover_text("Whose pull requests to show");
                     ui.checkbox(&mut self.hide_drafts, "Hide drafts");
                     ui.checkbox(&mut self.group_stacks, "Group stacks")
                         .on_hover_text(

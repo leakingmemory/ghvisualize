@@ -11,7 +11,7 @@ use crate::backend;
 use crate::config::{Config, config_path};
 use crate::diff_window::{DiffAction, DiffWindow, diff_key};
 use crate::model::*;
-use crate::pr_dialog::{DialogAction, PrDialog};
+use crate::pr_dialog::{AuthorFilter, DialogAction, PrDialog};
 
 enum Msg {
     Status(String, RepoStatus),
@@ -224,7 +224,7 @@ impl App {
     }
 
     /// Show the pull request window of a repo, (re)loading its list.
-    fn open_pull_requests(&mut self, repo: &RepoEntry, ctx: &egui::Context) {
+    fn open_pull_requests(&mut self, repo: &RepoEntry, authors: AuthorFilter, ctx: &egui::Context) {
         let idx = match self
             .pr_dialogs
             .iter()
@@ -241,6 +241,7 @@ impl App {
                 self.pr_dialogs.len() - 1
             }
         };
+        self.pr_dialogs[idx].authors = authors;
         self.fetch_pull_requests(idx, ctx);
     }
 
@@ -480,7 +481,7 @@ impl App {
             ("Issues", "Open issues (unassigned)"),
             (
                 "Pull requests",
-                "Open PRs: draft / approved / changes requested / awaiting review",
+                "Open PRs, by who opened them; how many request your review",
             ),
             (
                 "Dependabot",
@@ -499,7 +500,7 @@ impl App {
             .column(Column::initial(220.0).at_least(120.0).clip(true))
             .column(Column::initial(200.0).clip(true))
             .column(Column::initial(110.0))
-            .column(Column::initial(190.0))
+            .column(Column::initial(300.0))
             .column(Column::initial(170.0))
             .column(Column::initial(170.0))
             .column(Column::initial(70.0))
@@ -533,7 +534,8 @@ impl App {
                                         .on_hover_text("uncommitted/untracked files");
                                 }
                                 if l.ahead > 0 {
-                                    ui.label(format!("↑{}", l.ahead)).on_hover_text("commits ahead of upstream");
+                                    ui.label(format!("↑{}", l.ahead))
+                                        .on_hover_text("commits ahead of upstream");
                                 }
                                 if l.behind > 0 {
                                     ui.colored_label(YELLOW, format!("↓{}", l.behind))
@@ -551,19 +553,8 @@ impl App {
                         });
                         row.col(|ui| {
                             section(ui, status.map(|s| &s.prs), loading, |ui, p| {
-                                if count_label(ui, p.open, "Show the open pull requests", None)
-                                    .clicked()
-                                {
-                                    show_prs = Some(repo.clone());
-                                }
-                                if p.open > 0 {
-                                    let txt = format!(
-                                        "{}d · {}✔ · {}✘ · {}?",
-                                        p.draft, p.approved, p.changes_requested, p.review_required
-                                    );
-                                    ui.weak(txt).on_hover_text(
-                                        "draft · approved · changes requested · review required\n(from first 100 open PRs)",
-                                    );
+                                if let Some(f) = pr_cell(ui, p, repo) {
+                                    show_prs = Some((repo.clone(), f));
                                 }
                             })
                         });
@@ -579,7 +570,12 @@ impl App {
                         });
                         row.col(|ui| {
                             section(ui, status.map(|s| &s.secret_scanning), loading, |ui, n| {
-                                count_link(ui, *n, &repo.web_url("/security/secret-scanning"), Some(RED));
+                                count_link(
+                                    ui,
+                                    *n,
+                                    &repo.web_url("/security/secret-scanning"),
+                                    Some(RED),
+                                );
                             })
                         });
                         row.col(|ui| {
@@ -594,7 +590,10 @@ impl App {
                                 to_refresh.push(repo.clone());
                             }
                             if self.pending_remove.as_deref() == Some(key.as_str()) {
-                                if ui.small_button(RichText::new("Remove?").color(RED)).clicked() {
+                                if ui
+                                    .small_button(RichText::new("Remove?").color(RED))
+                                    .clicked()
+                                {
                                     to_remove = Some(key.clone());
                                 }
                                 if ui.small_button("Cancel").clicked() {
@@ -615,8 +614,8 @@ impl App {
         for r in to_refresh {
             self.refresh(&r, &ctx);
         }
-        if let Some(r) = show_prs {
-            self.open_pull_requests(&r, &ctx);
+        if let Some((r, authors)) = show_prs {
+            self.open_pull_requests(&r, authors, &ctx);
         }
         if let Some(k) = to_remove {
             self.pending_remove = None;
@@ -651,6 +650,80 @@ fn section<T>(
             ui.weak("n/a").on_hover_text(e);
         }
     }
+}
+
+/// The pull request cell: the total, then other people's, the user's own
+/// and bots' pull requests, and how many request the user's review. Returns
+/// the author filter to open the pull request window with, if clicked.
+fn pr_cell(ui: &mut egui::Ui, p: &PrSummary, repo: &RepoEntry) -> Option<AuthorFilter> {
+    let mut clicked = None;
+    let partial = if p.complete {
+        ""
+    } else {
+        "\n(some pages failed to load; counts are partial)"
+    };
+    let states = format!(
+        "{} draft · {} approved · {} changes requested · {} awaiting review{partial}",
+        p.draft, p.approved, p.changes_requested, p.review_required
+    );
+    if count_label(
+        ui,
+        p.open,
+        &format!("Show all open pull requests\n{states}"),
+        None,
+    )
+    .clicked()
+    {
+        clicked = Some(AuthorFilter::All);
+    }
+    if p.open == 0 {
+        return clicked;
+    }
+    ui.weak("·");
+    let mut others = RichText::new(format!("{} others", p.others));
+    if p.others > 0 {
+        others = others.strong();
+    }
+    let tip = format!(
+        "Other people's pull requests ({} awaiting review)",
+        p.others_review_required
+    );
+    if ui.link(others).on_hover_text(tip).clicked() {
+        clicked = Some(AuthorFilter::Others);
+    }
+    if p.mine > 0
+        && ui
+            .link(RichText::new(format!("{} mine", p.mine)).weak())
+            .on_hover_text("Your own pull requests")
+            .clicked()
+    {
+        clicked = Some(AuthorFilter::Mine);
+    }
+    if p.bots > 0
+        && ui
+            .link(RichText::new(format!("{} bots", p.bots)).weak())
+            .on_hover_text("Pull requests opened by bots (Dependabot, Renovate, …)")
+            .clicked()
+    {
+        clicked = Some(AuthorFilter::Bots);
+    }
+    if p.for_viewer > 0 {
+        let url = repo.web_url("/pulls?q=is%3Apr+is%3Aopen+review-requested%3A%40me");
+        if ui
+            .link(
+                RichText::new(format!("{} for you", p.for_viewer))
+                    .strong()
+                    .color(ORANGE),
+            )
+            .on_hover_text(format!(
+                "Pull requests that request your review, directly or through a team\n{url}"
+            ))
+            .clicked()
+        {
+            ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+        }
+    }
+    clicked
 }
 
 /// A clickable count: green when zero, `nonzero_color` (if any) otherwise.
