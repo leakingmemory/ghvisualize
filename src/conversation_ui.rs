@@ -25,8 +25,7 @@ struct Compose {
     title: String,
     to: String,
     message: String,
-    /// Index into the monitored repositories.
-    repo: Option<usize>,
+    repo: Option<RepoEntry>,
     pr: String,
     refs: String,
     error: Option<String>,
@@ -88,14 +87,30 @@ impl ConversationTasks {
     }
 
     pub fn start(&mut self) {
+        self.start_with(ConvKind::Question, None, None, Vec::new(), String::new());
+    }
+
+    /// Open the dialog filled in, e.g. from a line of a pull request's diff.
+    pub fn start_with(
+        &mut self,
+        kind: ConvKind,
+        repo: Option<RepoEntry>,
+        pr: Option<u64>,
+        refs: Vec<FileRef>,
+        message: String,
+    ) {
         self.compose = Some(Compose {
-            kind: ConvKind::Question,
+            kind,
             title: String::new(),
             to: String::new(),
-            message: String::new(),
-            repo: None,
-            pr: String::new(),
-            refs: String::new(),
+            message,
+            repo,
+            pr: pr.map(|n| n.to_string()).unwrap_or_default(),
+            refs: refs
+                .iter()
+                .map(FileRef::display)
+                .collect::<Vec<_>>()
+                .join(" "),
             error: None,
         });
     }
@@ -273,16 +288,25 @@ impl ConversationTasks {
                     ui.label("Repository");
                     let selected = f
                         .repo
-                        .and_then(|i| monitored.get(i))
+                        .as_ref()
                         .map(|r| r.display_name())
                         .unwrap_or_else(|| "(none)".to_string());
+                    // A pre-filled repository that is not monitored is a
+                    // choice too.
+                    let mut choices: Vec<RepoEntry> = monitored.to_vec();
+                    if let Some(r) = &f.repo {
+                        if !choices.iter().any(|c| c.key() == r.key()) {
+                            choices.push(r.clone());
+                        }
+                    }
                     egui::ComboBox::from_id_salt("ask-agent-repo")
                         .selected_text(selected)
                         .width(400.0)
                         .show_ui(ui, |ui| {
                             ui.selectable_value(&mut f.repo, None, "(none)");
-                            for (i, r) in monitored.iter().enumerate() {
-                                ui.selectable_value(&mut f.repo, Some(i), r.display_name());
+                            for r in choices {
+                                let name = r.display_name();
+                                ui.selectable_value(&mut f.repo, Some(r), name);
                             }
                         });
                     ui.end_row();
@@ -327,7 +351,7 @@ impl ConversationTasks {
             if f.message.trim().is_empty() {
                 return Err("Write a message first.".into());
             }
-            let Some(repo) = f.repo.and_then(|i| monitored.get(i)) else {
+            let Some(repo) = &f.repo else {
                 return Ok(None);
             };
             let pr = match f.pr.trim().trim_start_matches('#') {

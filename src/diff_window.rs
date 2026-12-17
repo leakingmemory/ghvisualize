@@ -9,10 +9,12 @@ use eframe::egui::{self, Color32, FontId, RichText, Sense, TextStyle, text::Layo
 
 use crate::agent::{self, ItemKind, ItemStatus, ReviewDraft, VerdictKind};
 use crate::backend::{ReviewSubmission, SubmitComment, ThreadOp};
+use crate::conversation::ConvKind;
 use crate::diff::{Diff, FileDiff, FileStatus, LineKind};
 use crate::model::{
     AgentRef, AuthorKind, PullRequest, RepoEntry, Review, ReviewComment, ReviewThread,
 };
+use crate::question::FileRef;
 use crate::review::{self, Placement};
 use crate::stack::StackContext;
 
@@ -58,6 +60,8 @@ enum Click {
     Op(ThreadOp),
     /// Ask for a reason or a confirmation first.
     Form(FormKind),
+    /// Ask an agent about a diff line (file, hunk, line).
+    AskAgent(ConvKind, usize, usize, usize),
 }
 
 /// What a small dialog asks for before acting on GitHub.
@@ -165,6 +169,8 @@ pub struct DiffWindow {
     form: Option<ActionForm>,
     /// A GitHub action chosen this frame, for `show` to return.
     pending_op: Option<ThreadOp>,
+    /// An "ask an agent" chosen this frame, for `show` to return.
+    pending_ask: Option<(ConvKind, Option<FileRef>, String)>,
     /// A GitHub action is running.
     op_busy: bool,
     /// Result of the last GitHub action.
@@ -178,6 +184,9 @@ pub enum DiffAction {
     Submit(ReviewSubmission, Vec<String>),
     /// Resolve, delete, hide or dismiss something on GitHub.
     ThreadOp(ThreadOp),
+    /// Ask an agent a question, or give it a task, about a line: open the
+    /// Ask an agent dialog with this reference and message filled in.
+    AskAgent(ConvKind, Option<FileRef>, String),
 }
 
 impl DiffWindow {
@@ -215,6 +224,7 @@ impl DiffWindow {
             reviews: None,
             form: None,
             pending_op: None,
+            pending_ask: None,
             op_busy: false,
             op_message: None,
         };
@@ -536,6 +546,9 @@ impl DiffWindow {
         }
         if let Some(op) = self.action_dialog(ctx) {
             self.pending_op = Some(op);
+        }
+        if let Some((kind, r, message)) = self.pending_ask.take() {
+            return DiffAction::AskAgent(kind, r, message);
         }
         if let Some(op) = self.pending_op.take() {
             if !self.op_busy {
@@ -1206,6 +1219,37 @@ impl DiffWindow {
             Some(Click::OpenUrl(url)) => ui.ctx().open_url(egui::OpenUrl::new_tab(url)),
             Some(Click::Op(op)) => self.pending_op = Some(op),
             Some(Click::Form(kind)) => self.open_form(kind),
+            Some(Click::AskAgent(kind, fi, hi, li)) => {
+                let f = &diff.files[fi];
+                let l = &f.hunks[hi].lines[li];
+                let path = f.path().to_string();
+                let pr = self.pr.number;
+                let (r, about) = match l.new_no {
+                    // Lines of the pull request's head: the agent can open them.
+                    Some(n) => (
+                        Some(FileRef {
+                            path: path.clone(),
+                            start_line: None,
+                            line: Some(n),
+                        }),
+                        format!("About `{path}:{n}` in #{pr}:"),
+                    ),
+                    None => (
+                        Some(FileRef {
+                            path: path.clone(),
+                            start_line: None,
+                            line: None,
+                        }),
+                        format!(
+                            "About line {} of `{path}` as it was before #{pr} (the pull request \
+                             removes it):",
+                            l.old_no.unwrap_or(0)
+                        ),
+                    ),
+                };
+                let message = format!("{about}\n\n```\n{}\n```\n\n", l.text);
+                self.pending_ask = Some((kind, r, message));
+            }
             Some(Click::ToggleInclude(id)) => {
                 let status = self
                     .draft
@@ -1549,7 +1593,7 @@ fn paint_row(ui: &mut egui::Ui, pc: &PaintCtx, row: Row) -> Option<Click> {
                 &format!("{marker} {}", l.text.replace('\t', "    ")),
                 color,
             );
-            (bg, Sense::hover())
+            (bg, Sense::click())
         }
     };
 
@@ -1562,6 +1606,24 @@ fn paint_row(ui: &mut egui::Ui, pc: &PaintCtx, row: Row) -> Option<Click> {
     let pos = egui::pos2(rect.left() + 4.0, rect.center().y - galley.size().y / 2.0);
     ui.painter().galley(pos, galley, text_color);
 
+    if let Row::Line(fi, hi, li) = row {
+        let line = &diff.files[fi].hunks[hi].lines[li];
+        if line.kind == LineKind::NoNewline {
+            return None;
+        }
+        let mut click = None;
+        response.context_menu(|ui| {
+            if ui.button("Ask an agent about this line…").clicked() {
+                click = Some(Click::AskAgent(ConvKind::Question, fi, hi, li));
+                ui.close();
+            }
+            if ui.button("Give an agent a task about this line…").clicked() {
+                click = Some(Click::AskAgent(ConvKind::Task, fi, hi, li));
+                ui.close();
+            }
+        });
+        return click;
+    }
     let clickable = matches!(row, Row::File(_) | Row::Thread(_) | Row::Comment(..));
     if !clickable {
         return None;

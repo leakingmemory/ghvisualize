@@ -180,6 +180,11 @@ ghvisualize-agent reply t1 --from my-agent --body "…"           # questions
 ghvisualize-agent done t1 --from my-agent --body "…"            # tasks; --failed if it could not be done
 ```
 
+In a pull request's diff, right-click a code line for **Ask an agent about
+this line…** or **Give an agent a task about this line…**: the dialog opens
+with the repository, pull request and line filled in and the line's code
+quoted, ready for your text.
+
 The task list shows conversations waiting for an agent greyed out: queued,
 seen, or "<agent> is working on it". A reply or report turns one into a
 task for you, and ghvisualize asks for your attention. **Read reply** /

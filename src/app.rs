@@ -383,6 +383,17 @@ impl App {
             match self.diff_windows[idx].show(ctx) {
                 DiffAction::None => {}
                 DiffAction::Refresh => self.fetch_diff(idx, ctx),
+                DiffAction::AskAgent(kind, r, message) => {
+                    let w = &self.diff_windows[idx];
+                    let (repo, pr) = (w.repo.clone(), w.pr.number);
+                    self.tasks.conversations.start_with(
+                        kind,
+                        Some(repo),
+                        Some(pr),
+                        r.into_iter().collect(),
+                        message,
+                    );
+                }
                 DiffAction::ThreadOp(op) => {
                     let w = &self.diff_windows[idx];
                     let (repo, key) = (w.repo.clone(), w.key());
