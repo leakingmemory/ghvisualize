@@ -873,3 +873,71 @@ mod tests {
         cmd(&["clear", &pr]).unwrap();
     }
 }
+
+/// Posts a staged draft the way the app's submit dialog does, for testing
+/// without the GUI: REPO_DIR, PR, EVENT (COMMENT|APPROVE|REQUEST_CHANGES).
+#[cfg(test)]
+mod live_submit {
+    use super::*;
+
+    #[test]
+    #[ignore]
+    fn live_submit_draft() {
+        assert!(std::env::var_os("GHVISUALIZE_REVIEWS_DIR").is_some());
+        let dir = std::env::var("REPO_DIR").unwrap();
+        let number: u64 = std::env::var("PR").unwrap().parse().unwrap();
+        let event: &'static str = match std::env::var("EVENT").unwrap().as_str() {
+            "APPROVE" => "APPROVE",
+            "REQUEST_CHANGES" => "REQUEST_CHANGES",
+            _ => "COMMENT",
+        };
+        let repo = backend::resolve_clone(Path::new(&dir)).unwrap();
+        let path = agent::draft_path(&repo, number).unwrap();
+        let mut d = agent::load(&path).unwrap().expect("a draft");
+        let staged: Vec<&DraftItem> = d
+            .items
+            .iter()
+            .filter(|i| i.kind == ItemKind::Comment && i.status == ItemStatus::Pending)
+            .collect();
+        let commit = staged
+            .first()
+            .map(|i| i.commit.clone())
+            .or_else(|| d.verdict.as_ref().map(|v| v.commit.clone()))
+            .unwrap();
+        let sub = backend::ReviewSubmission {
+            number,
+            commit,
+            event,
+            body: d
+                .verdict
+                .as_ref()
+                .map(|v| v.body.clone())
+                .unwrap_or_default(),
+            comments: staged
+                .iter()
+                .map(|i| backend::SubmitComment {
+                    path: i.path.clone().unwrap(),
+                    line: i.line.unwrap(),
+                    start_line: i.start_line,
+                    side: i.side.api_name(),
+                    body: i.body.clone(),
+                })
+                .collect(),
+        };
+        let ids: Vec<String> = staged.iter().map(|i| i.id.clone()).collect();
+        let url = backend::submit_review(&repo, &sub).unwrap();
+        println!("posted: {url}");
+        for id in &ids {
+            d.item_mut(id).unwrap().status = ItemStatus::Posted;
+        }
+        d.verdict = None;
+        agent::save(&path, &mut d).unwrap();
+        let threads = backend::fetch_review_threads(&repo, number).unwrap();
+        for t in &threads {
+            println!(
+                "thread {}:{:?} by {}: {}",
+                t.path, t.line, t.comments[0].author, t.comments[0].body
+            );
+        }
+    }
+}
