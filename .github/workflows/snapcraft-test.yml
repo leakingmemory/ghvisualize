@@ -20,7 +20,36 @@ jobs:
 
       - name: Build snap
         id: build
+        # A normal build takes 10-20 minutes. Snap downloads inside the build
+        # instance have hung for over an hour; fail instead, so the step
+        # below can show what was stuck.
+        timeout-minutes: 40
         uses: snapcore/action-build@3bdaa03e1ba6bf59a65f84a751d943d549a54e79 # v1.3.0
+        with:
+          snapcraft-args: --verbosity=debug
+
+      - name: Show what the build was doing
+        if: failure()
+        run: |
+          set -x
+          sudo lxc list --all-projects || true
+          for p in $(sudo lxc project list -f csv | cut -d, -f1 | sed 's/ (current)//'); do
+            for i in $(sudo lxc list --project "$p" -f csv -c n); do
+              sudo lxc exec --project "$p" "$i" -- snap changes || true
+              sudo lxc exec --project "$p" "$i" -- snap tasks --last=install || true
+              sudo lxc exec --project "$p" "$i" -- ps auxf || true
+              sudo lxc exec --project "$p" "$i" -- journalctl -u snapd --no-pager -n 100 || true
+            done
+          done
+
+      - name: Upload the snapcraft log
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: snapcraft-log
+          path: /home/runner/.local/state/snapcraft/log/
+          if-no-files-found: warn
+          retention-days: 7
 
       - name: Upload artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
