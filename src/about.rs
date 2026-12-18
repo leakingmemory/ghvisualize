@@ -27,6 +27,8 @@ pub struct About {
     tab: Tab,
     /// Decompressed on first view.
     deps: Option<String>,
+    /// The instance key's fingerprint, or why there is none.
+    pub instance_key: Option<Result<String, String>>,
 }
 
 fn decompress_deps() -> String {
@@ -61,6 +63,31 @@ impl About {
                         );
                         ui.add_space(8.0);
                         ui.hyperlink_to(REPO_URL, REPO_URL);
+                        ui.add_space(8.0);
+                        match &self.instance_key {
+                            Some(Ok(fp)) => {
+                                ui.horizontal(|ui| {
+                                    ui.label("Instance key:");
+                                    ui.label(RichText::new(fp).monospace());
+                                    if ui.small_button("Copy").clicked() {
+                                        ui.ctx().copy_text(fp.clone());
+                                    }
+                                })
+                                .response
+                                .on_hover_text(
+                                    "This installation's identity (Ed25519 + ML-DSA-65), like an \
+                                     SSH host key. Other apps can pin this fingerprint. \
+                                     `ghvisualize-agent instance-key` prints the public key.",
+                                );
+                            }
+                            Some(Err(e)) => {
+                                ui.colored_label(
+                                    ui.visuals().error_fg_color,
+                                    format!("Instance key: {e}"),
+                                );
+                            }
+                            None => {}
+                        }
                         ui.add_space(8.0);
                         ui.label(
                             "This program is free software: you can redistribute it and/or \

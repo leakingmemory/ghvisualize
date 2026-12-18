@@ -227,6 +227,23 @@ host works with it; inside Flatpak the tool runs as `flatpak run
 --command=ghvisualize-agent org.radiotube.ghvisualize`. The snap keeps drafts
 in its own data directory and ships the tool as `ghvisualize.agent`.
 
+## Instance key
+
+Every installation (one per user and machine) creates an **instance key** on
+first start, like an SSH host key, so other apps, and later perhaps a phone,
+can recognise this ghvisualize and talk to it securely. The key only signs:
+connections will agree on their own encryption keys, so a stolen instance key
+cannot decrypt past traffic. It is a hybrid of Ed25519 and ML-DSA-65 (FIPS 204,
+post-quantum); a signature counts only if both halves verify.
+
+- The private key is `instance/instance_key` in ghvisualize's data directory
+  (mode 0600; refused if others can read it), and the public key is
+  `instance/instance_key.pub`. Inside the snap, that's the snap's own data
+  directory, so no extra access is needed.
+- **Help → About** shows the fingerprint (`SHA256:…`), with a copy button.
+- `ghvisualize-agent instance-key [--json]` prints the public key and
+  fingerprint.
+
 ## Installing
 
 ```sh

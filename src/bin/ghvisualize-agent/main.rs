@@ -312,6 +312,9 @@ fn run(raw: Vec<String>) -> Result<()> {
     if cmd == "repos" || cmd == "prs" {
         return run_listing(cmd, rest, &args).map_err(with_hint);
     }
+    if cmd == "instance-key" {
+        return run_instance_key(rest, &args).map_err(with_hint);
+    }
     if ["ask", "answer", "questions", "withdraw"].contains(&cmd) {
         return questions::run(cmd, rest, &args).map_err(with_hint);
     }
@@ -332,6 +335,36 @@ fn run(raw: Vec<String>) -> Result<()> {
     let repo = args.repo().map_err(with_hint)?;
     let path = agent::draft_path(&repo, number)?;
     run_command(cmd, number, extra, &args, &repo, &path).map_err(with_hint)
+}
+
+/// `instance-key`: print the public instance key, creating it if needed.
+fn run_instance_key(rest: &[String], args: &Args) -> Result<()> {
+    if let Some(x) = rest.first() {
+        usage!("unexpected argument {x:?}");
+    }
+    args.only(&["--json"])?;
+    let key = ghvisualize::instance_key::InstanceKey::load_or_create()?;
+    let dir = ghvisualize::instance_key::key_dir().context("no data directory")?;
+    let pub_path = dir.join("instance_key.pub");
+    let line = std::fs::read_to_string(&pub_path)
+        .unwrap_or_else(|_| key.public().to_line(""))
+        .trim()
+        .to_string();
+    let fingerprint = key.public().fingerprint();
+    if args.flag("--json") {
+        let v = serde_json::json!({
+            "algorithm": ghvisualize::instance_key::ALGORITHM,
+            "fingerprint": fingerprint,
+            "public_key": line,
+            "public_key_file": pub_path,
+        });
+        println!("{}", serde_json::to_string_pretty(&v)?);
+    } else {
+        println!("fingerprint: {fingerprint}");
+        println!("public key:  {line}");
+        println!("file:        {}", pub_path.display());
+    }
+    Ok(())
 }
 
 /// The `repos` and `prs` commands, which take no pull request number.

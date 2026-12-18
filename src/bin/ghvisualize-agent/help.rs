@@ -67,6 +67,10 @@ Reviewing one pull request:
   remove    Remove items from the draft by id, or the verdict.
   clear     Delete the whole draft.
 
+This installation:
+  instance-key  Print this ghvisualize's public instance key and
+            fingerprint (created on first use), for other apps to pin.
+
 <PR> is the pull request number (\"123\" or \"#123\").
 
 Global options:
@@ -214,6 +218,43 @@ Options:
 
 Example:
   ghvisualize-agent reply t3 --from release-bot --body-file answer.md
+";
+
+pub const INSTANCE_KEY: &str = "\
+ghvisualize-agent instance-key: this installation's identity
+
+Usage:
+  ghvisualize-agent instance-key [--json]
+
+Every ghvisualize installation (one per user and machine) has an instance
+key, like an SSH host key: created on first use, then kept. Other apps (and
+later perhaps a phone) pin its fingerprint on first contact and check later
+that they talk to the same instance. The key only signs; connections will
+get their own encryption keys, so a stolen instance key cannot decrypt past
+traffic.
+
+The key is a hybrid of Ed25519 and ML-DSA-65 (FIPS 204, post-quantum); a
+signature is valid only if both halves verify.
+
+Files, in ghvisualize's data directory (GHVISUALIZE_INSTANCE_DIR overrides
+it):
+  instance/instance_key       the private key (mode 0600; refused if others
+                              can read it). Never print or copy it.
+  instance/instance_key.pub   the public key line printed below.
+
+Prints:
+  fingerprint: SHA256:<base64>
+  public key:  ghvisualize-ed25519-mldsa65 <base64 key blob> <comment>
+  file:        <path of instance_key.pub>
+
+Options:
+  --json    Print {\"algorithm\", \"fingerprint\", \"public_key\" (the whole
+            line), \"public_key_file\"}.
+
+The ghvisualize window shows the fingerprint under Help → About.
+
+Example:
+  ghvisualize-agent instance-key --json
 ";
 
 pub const AGENTS: &str = "\
@@ -791,6 +832,7 @@ pub fn command(name: &str) -> Option<&'static str> {
         "reply" => REPLY,
         "take" => TAKE,
         "agents" => AGENTS,
+        "instance-key" => INSTANCE_KEY,
         "release" => RELEASE,
         "done" => DONE,
         "ask" => ASK,
@@ -810,7 +852,7 @@ pub fn command(name: &str) -> Option<&'static str> {
     })
 }
 
-pub const COMMANDS: [&str; 20] = [
+pub const COMMANDS: [&str; 21] = [
     "inbox",
     "take",
     "read",
@@ -818,6 +860,7 @@ pub const COMMANDS: [&str; 20] = [
     "done",
     "release",
     "agents",
+    "instance-key",
     "ask",
     "answer",
     "questions",

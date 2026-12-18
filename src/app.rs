@@ -15,6 +15,7 @@ use crate::backend;
 use crate::config::{Config, config_path};
 use crate::conversation::ConvKind;
 use crate::diff_window::{DiffAction, DiffWindow, diff_key};
+use crate::instance_key;
 use crate::model::*;
 use crate::pr_dialog::{AuthorFilter, DialogAction, PrDialog};
 use crate::repo_browser::{BrowserAction, RepoBrowser};
@@ -111,6 +112,12 @@ impl App {
             repo_browsers: Vec::new(),
             agents: AgentsView::default(),
         };
+        // This installation's identity, created on first start.
+        app.about.instance_key = Some(
+            instance_key::InstanceKey::load_or_create()
+                .map(|k| k.public().fingerprint())
+                .map_err(|e| format!("{e:#}")),
+        );
         app.refresh_all(&cc.egui_ctx);
         app
     }
