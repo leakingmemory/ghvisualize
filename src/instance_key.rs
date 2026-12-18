@@ -222,8 +222,15 @@ impl PublicKey {
 
     /// `SHA256:<unpadded base64>`, as OpenSSH prints fingerprints.
     pub fn fingerprint(&self) -> String {
-        let digest = Sha256::digest(self.to_blob());
-        format!("SHA256:{}", STANDARD_NO_PAD.encode(digest))
+        format!(
+            "SHA256:{}",
+            STANDARD_NO_PAD.encode(self.fingerprint_bytes())
+        )
+    }
+
+    /// The SHA-256 of the key blob, which the fingerprint shows.
+    pub fn fingerprint_bytes(&self) -> [u8; 32] {
+        Sha256::digest(self.to_blob()).into()
     }
 
     /// The public key file's line.
@@ -287,12 +294,12 @@ fn ed25519_message(message: &[u8]) -> Vec<u8> {
     m
 }
 
-fn put_string(out: &mut Vec<u8>, bytes: &[u8]) {
+pub(crate) fn put_string(out: &mut Vec<u8>, bytes: &[u8]) {
     out.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
     out.extend_from_slice(bytes);
 }
 
-fn take_string<'a>(rest: &mut &'a [u8]) -> Result<&'a [u8]> {
+pub(crate) fn take_string<'a>(rest: &mut &'a [u8]) -> Result<&'a [u8]> {
     if rest.len() < 4 {
         bail!("truncated key data");
     }
@@ -322,7 +329,7 @@ fn comment() -> String {
     }
 }
 
-fn create_dir_private(dir: &Path) -> Result<()> {
+pub(crate) fn create_dir_private(dir: &Path) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
@@ -338,7 +345,7 @@ fn create_dir_private(dir: &Path) -> Result<()> {
     }
 }
 
-fn write_private(path: &Path, data: &[u8]) -> Result<()> {
+pub(crate) fn write_private(path: &Path, data: &[u8]) -> Result<()> {
     let mut opts = fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -355,7 +362,7 @@ fn write_private(path: &Path, data: &[u8]) -> Result<()> {
 }
 
 /// Like ssh, refuse a private key others can read.
-fn check_private(path: &Path) -> Result<()> {
+pub(crate) fn check_private(path: &Path) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

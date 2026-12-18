@@ -244,6 +244,14 @@ post-quantum); a signature counts only if both halves verify.
 - `ghvisualize-agent instance-key [--json]` prints the public key and
   fingerprint.
 
+For store-and-forward transports (planned: drop folders in an S3-compatible
+bucket, for a phone app), each instance also has **receiving keys** for X-Wing
+(X25519 + ML-KEM-768), published in certificates signed by the instance key.
+They rotate weekly and are deleted after 30 days. A message is encrypted to
+the recipient's current receiving key (HKDF-SHA256, ChaCha20-Poly1305) and
+signed by the sender's instance key; the recipient checks the signature
+against the sender's pinned key before decrypting (see `src/sealed.rs`).
+
 ## Installing
 
 ```sh
