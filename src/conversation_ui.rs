@@ -468,6 +468,21 @@ impl ConversationTasks {
                         }
                     }
                 });
+                // Questions an agent asked you while working on this.
+                let asked: Vec<crate::question::Question> = crate::question::list()
+                    .into_iter()
+                    .map(|(_, q)| q)
+                    .filter(|q| q.task.as_deref() == Some(c.id.as_str()))
+                    .collect();
+                for q in &asked {
+                    let state = match (&q.answer, q.status) {
+                        (Some(a), _) if !a.choices.is_empty() => {
+                            format!("{}: {}", q.status.name(), a.choices.join(", "))
+                        }
+                        (_, s) => s.name().to_string(),
+                    };
+                    ui.weak(format!("Question {} ({state}): {}", q.id, q.title));
+                }
                 ui.separator();
                 egui::ScrollArea::vertical()
                     .id_salt("conversation-messages")

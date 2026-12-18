@@ -39,6 +39,14 @@ pub struct Question {
     /// What the question is about, if anything specific.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<QuestionContext>,
+    /// The asking agent's note to its future self (where it was, what it
+    /// will do with each answer); returned with the answer.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub note: String,
+    /// The conversation (a user's question or task, "t3") this question
+    /// came up in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<String>,
     #[serde(default)]
     pub status: Status,
     #[serde(default, skip_serializing_if = "Option::is_none")]

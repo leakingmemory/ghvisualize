@@ -42,6 +42,8 @@ pub fn run(cmd: &str, rest: &[String], args: &Args) -> Result<()> {
                 "--pr",
                 "--ref",
                 "--from",
+                "--note",
+                "--task",
                 "--wait",
                 "--timeout",
                 "--json",
@@ -189,9 +191,25 @@ fn ask(args: &Args) -> Result<()> {
     };
     let wait = args.flag("--wait");
     let limit = timeout(args)?;
+    let note = args.get("--note").unwrap_or("").trim().to_string();
+    let task = match args.get("--task").map(str::trim) {
+        None => None,
+        Some(t) => {
+            let path = ghvisualize::conversation::conversation_path(t)
+                .map_err(|e| usage(format!("--task: {e:#}")))?;
+            if !path.exists() {
+                return Err(usage(format!(
+                    "--task: there is no conversation {t} (`ghvisualize-agent inbox --all` lists them)"
+                )));
+            }
+            Some(t.to_string())
+        }
+    };
     let id = question::create(Question {
         title,
         body,
+        note,
+        task,
         asked_by: args.get("--from").unwrap_or("").trim().to_string(),
         options,
         multiple: args.flag("--multiple"),
@@ -335,9 +353,18 @@ fn describe(q: &Question, full: bool) -> String {
         }
         let _ = writeln!(out, "    about {about}");
     }
+    if let Some(t) = &q.task {
+        let _ = writeln!(out, "    part of {t}");
+    }
     if full {
         for l in q.body.lines() {
             let _ = writeln!(out, "    | {l}");
+        }
+        if !q.note.is_empty() {
+            let _ = writeln!(out, "    your note:");
+            for l in q.note.lines() {
+                let _ = writeln!(out, "        {l}");
+            }
         }
         for o in &q.options {
             let d = if o.description.is_empty() {

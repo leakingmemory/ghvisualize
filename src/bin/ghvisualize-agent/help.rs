@@ -170,7 +170,8 @@ Usage:
   ghvisualize-agent read <ID> [--json]
 
 Prints every message of a conversation, oldest first, in the format of
-`inbox`; an agent's report on a task is shown as \"<agent> reports DONE\" or
+`inbox`, then any questions agents asked the user about it (`ask --task`)
+as \"question <ID> (<status>: <answer>): <title>\"; an agent's report on a task is shown as \"<agent> reports DONE\" or
 \"reports NOT DONE\". Reading marks the user's messages as seen, which the
 user sees in the ghvisualize window. Take the conversation first (`take`)
 when other agents may be working too.
@@ -312,6 +313,7 @@ Usage:
                     [--option LABEL[::DESCRIPTION]]... [--multiple]
                     [--text none|optional|required] [--title TEXT]
                     [--pr N] [--ref PATH[:LINE[-LINE]]]... [--from NAME]
+                    [--note TEXT] [--task ID]
                     [--wait [--timeout SECONDS]] [--json]
 
 Puts a question in front of the user: it appears as a task in the
@@ -335,6 +337,15 @@ The question:
                       default with options) or required (the default, and
                       the only choice, without options).
   --from NAME         Who is asking (your name or task), shown to the user.
+  --note TEXT         A note to yourself, returned with the answer: where
+                      you were and what you will do with each answer, so
+                      the answer still makes sense if you (or another agent)
+                      come back to it with no memory of asking. Shown to the
+                      user only folded away.
+  --task ID           The conversation (t1, t2, ...) you are working on for
+                      the user, when the question comes up in it. The
+                      question then shows inside that task in the app, and
+                      `read ID` lists it with its answer.
 
 What it is about (all optional; any of them ties the question to a
 repository: -C/-R, or the current directory's clone):
@@ -378,6 +389,8 @@ Prints the question and, once the user has acted, the answer:
       about <repo> [#PR] [references]
       | <question text>
       option: <label>[: <description>]
+      your note:       (when you asked with --note)
+          <the note>
       chosen: <label>[, <label>...]
       text:            (\"reason:\" when declined)
           <the user's text>
@@ -401,6 +414,7 @@ Options:
                        \"context\": {\"host\", \"owner\", \"name\", \"path\",
                                    \"pr\", \"refs\": [{\"path\",
                                    \"start_line\", \"line\"}]},
+                       \"note\", \"task\",
                        \"status\", \"answer\": {\"choices\": [labels],
                                                \"text\", \"at\"},
                        \"created_at\"}

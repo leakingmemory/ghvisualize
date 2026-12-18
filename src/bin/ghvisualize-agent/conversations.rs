@@ -444,5 +444,23 @@ fn describe(c: &Conversation, full: bool) -> String {
             let _ = writeln!(out, "    {l}");
         }
     }
+    if full {
+        // Questions agents asked the user while working on it (ask --task).
+        for (_, q) in ghvisualize::question::list()
+            .into_iter()
+            .filter(|(_, q)| q.task.as_deref() == Some(c.id.as_str()))
+        {
+            let answer = match (&q.answer, q.status.name()) {
+                (Some(a), status) if !a.choices.is_empty() => {
+                    format!("{status}: {}", a.choices.join(", "))
+                }
+                (Some(a), status) if !a.text.is_empty() => {
+                    format!("{status}: {}", a.text.lines().next().unwrap_or(""))
+                }
+                (_, status) => status.to_string(),
+            };
+            let _ = writeln!(out, "    question {} ({answer}): {}", q.id, q.title);
+        }
+    }
     out
 }

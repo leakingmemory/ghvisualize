@@ -166,8 +166,12 @@ Open questions are tasks at the top of the main window, and ghvisualize asks
 for your attention when one arrives. **Answer…** shows the question, links
 the pull request and shows the referenced lines from your clone; pick an
 option and/or write an answer, or **Decline** (optionally with a reason) to
-let the agent decide. `ghvisualize-agent answer <id> [--wait]` gives the
-agent the answer; `questions` lists them and `withdraw` takes one back.
+let the agent decide. An agent can add `--note` (a note to itself about
+where it was, returned with the answer, so the answer makes sense even if
+it, or another agent, comes back to it with no memory of asking) and
+`--task tN` (the conversation it is working on, where the question then
+shows). `ghvisualize-agent answer <id> [--wait]` gives the agent the
+answer; `questions` lists them and `withdraw` takes one back.
 Questions live in `~/.local/share/ghvisualize/questions/`
 (`GHVISUALIZE_QUESTIONS_DIR` overrides it).
 

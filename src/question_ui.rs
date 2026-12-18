@@ -191,6 +191,16 @@ impl QuestionTasks {
                     meta.push_str(&format!(" by {}", q.asked_by));
                 }
                 ui.weak(meta);
+                if let Some(t) = &q.task {
+                    ui.weak(format!("Asked while working on your conversation {t}"));
+                }
+                if !q.note.is_empty() {
+                    egui::CollapsingHeader::new("The agent's own note")
+                        .id_salt(("question-note", &q.id))
+                        .show(ui, |ui| {
+                            ui.weak(&q.note);
+                        });
+                }
                 if let Some(c) = &q.context {
                     ui.horizontal(|ui| {
                         ui.label(format!("About {}/{}", c.owner, c.name));

@@ -107,7 +107,8 @@ impl Args {
                 "-V" | "--version" => a.version = true,
                 "-C" | "--repo" | "-R" | "--repo-name" | "--body" | "--body-file" | "--file"
                 | "--line" | "--start-line" | "--side" | "--max-age" | "--author" | "--limit"
-                | "--title" | "--option" | "--ref" | "--text" | "--pr" | "--from" | "--timeout" => {
+                | "--title" | "--option" | "--ref" | "--text" | "--pr" | "--from" | "--timeout"
+                | "--note" | "--task" => {
                     let Some(v) = it.next() else {
                         usage!("{arg} needs a value");
                     };
