@@ -10,6 +10,7 @@ pub mod backend;
 pub mod config;
 pub mod conversation;
 pub mod diff;
+pub mod dropbox;
 pub mod instance_key;
 pub mod merge;
 pub mod model;
