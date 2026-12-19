@@ -17,6 +17,7 @@ use crate::conversation::ConvKind;
 use crate::diff_window::{DiffAction, DiffWindow, diff_key};
 use crate::instance_key;
 use crate::model::*;
+use crate::pairing_ui::PairingWindow;
 use crate::pr_dialog::{AuthorFilter, DialogAction, PrDialog};
 use crate::repo_browser::{BrowserAction, RepoBrowser};
 use crate::tasks::{TaskAction, TaskList};
@@ -83,6 +84,7 @@ pub struct App {
     repo_browsers: Vec<RepoBrowser>,
     /// Agents serving the inbox.
     agents: AgentsView,
+    pairing: PairingWindow,
 }
 
 const RED: Color32 = Color32::from_rgb(220, 60, 60);
@@ -111,6 +113,7 @@ impl App {
             diff_windows: Vec::new(),
             repo_browsers: Vec::new(),
             agents: AgentsView::default(),
+            pairing: PairingWindow::default(),
         };
         // This installation's identity, created on first start.
         app.about.instance_key = Some(
@@ -691,6 +694,15 @@ impl App {
                 if changed {
                     self.save();
                 }
+                ui.separator();
+                if ui
+                    .button("Phone pairing…")
+                    .on_hover_text("Pair a phone through an S3-compatible bucket")
+                    .clicked()
+                {
+                    self.pairing.open = true;
+                    ui.close();
+                }
                 if let Some(p) = config_path() {
                     ui.separator();
                     ui.weak(format!("Config: {}", p.display()));
@@ -1158,6 +1170,7 @@ impl eframe::App for App {
         });
 
         self.about.show(ctx);
+        self.pairing.show(ctx);
         self.show_pr_dialogs(ctx);
 
         // Highlight the window while folders are being dragged over it.

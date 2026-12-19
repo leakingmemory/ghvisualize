@@ -137,9 +137,43 @@ impl std::fmt::Debug for S3Config {
     }
 }
 
+/// The bucket's name from what a user may paste: the name itself, an ARN
+/// (`arn:aws:s3:::name`) or an `s3://name` URL, which consoles show
+/// next to each other. Checked against S3's naming rules.
+pub fn bucket_name(input: &str) -> Result<String> {
+    let s = input.trim();
+    let s = s.strip_prefix("arn:aws:s3:::").unwrap_or(s);
+    let s = s.strip_prefix("s3://").unwrap_or(s);
+    let s = s.trim_end_matches('/');
+    let valid = (3..=63).contains(&s.len())
+        && s.chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '.' || c == '-')
+        && s.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && s.ends_with(|c: char| c.is_ascii_alphanumeric());
+    if !valid {
+        bail!(
+            "{input:?} is not a bucket name: use the bucket's name (3 to 63 lowercase \
+             letters, digits, dots and hyphens), not a path, ARN of another kind or URL"
+        );
+    }
+    Ok(s.to_string())
+}
+
 impl S3Config {
     pub fn path() -> Option<PathBuf> {
         crate::instance_key::key_dir().map(|d| d.join("s3.json"))
+    }
+
+    /// Write the configuration, readable only by the user (it holds the
+    /// secret key): a 0600 temporary file, then renamed into place.
+    pub fn save(&self, path: &Path) -> Result<()> {
+        if let Some(dir) = path.parent() {
+            crate::instance_key::create_dir_private(dir)?;
+        }
+        let tmp = path.with_extension("json.tmp");
+        let _ = fs::remove_file(&tmp);
+        crate::instance_key::write_private(&tmp, serde_json::to_string_pretty(self)?.as_bytes())?;
+        fs::rename(&tmp, path).with_context(|| format!("saving {}", path.display()))
     }
 
     /// Read the configuration; refused if others can read the file.
@@ -162,8 +196,20 @@ const SIGNED_FOR: Duration = Duration::from_secs(120);
 
 impl S3Store {
     pub fn new(config: &S3Config) -> Result<Self> {
-        let endpoint = url::Url::parse(&config.endpoint)
-            .with_context(|| format!("the endpoint {:?} is not a URL", config.endpoint))?;
+        let endpoint = url::Url::parse(config.endpoint.trim()).with_context(|| {
+            format!(
+                "the endpoint {:?} is not a URL (e.g. https://s3.eu-north-1.amazonaws.com)",
+                config.endpoint
+            )
+        })?;
+        if endpoint.path() != "/" || endpoint.query().is_some() {
+            bail!(
+                "the endpoint {:?} should be just the service address, without a path \
+                 (the bucket goes in its own field)",
+                config.endpoint
+            );
+        }
+        let name = bucket_name(&config.bucket)?;
         if endpoint.scheme() != "https" && !is_local(&endpoint) {
             bail!("the endpoint must use https (plain http only for localhost)");
         }
@@ -172,13 +218,18 @@ impl S3Store {
         } else {
             rusty_s3::UrlStyle::VirtualHost
         };
-        let bucket = rusty_s3::Bucket::new(
-            endpoint,
-            style,
-            config.bucket.clone(),
-            config.region.clone(),
-        )
-        .map_err(|e| anyhow::anyhow!("invalid bucket settings: {e}"))?;
+        let dotted = name.contains('.');
+        let bucket = rusty_s3::Bucket::new(endpoint, style, name, config.region.trim().to_string())
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "invalid bucket settings: {e}{}",
+                    if dotted && !config.path_style {
+                        " (a bucket name with dots may need path-style URLs)"
+                    } else {
+                        ""
+                    }
+                )
+            })?;
         // ring: builds without cmake (unlike aws-lc-rs), which keeps the snap
         // and Flatpak builds simple. Its TLS key exchange is not
         // post-quantum, hence the deprecation; that is acceptable here
@@ -193,6 +244,9 @@ impl S3Store {
             .tls_config(tls)
             .timeout_global(Some(Duration::from_secs(60)))
             .http_status_as_error(false)
+            // S3 answers a bucket asked in the wrong region with a redirect
+            // that has no Location header; report it instead of following.
+            .max_redirects(0)
             .build()
             .new_agent();
         Ok(Self {
@@ -207,14 +261,37 @@ fn is_local(url: &url::Url) -> bool {
     url.scheme() == "http" && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
 }
 
-fn s3_error(what: &str, status: u16, body: &str) -> anyhow::Error {
-    // S3 errors are XML with a <Code>; show that, not the whole document.
+type Response = ureq::http::Response<ureq::Body>;
+
+/// An error from a failed S3 response: its status and error code (S3
+/// errors are XML with a <Code>; not the whole document), and, when S3
+/// says the bucket lives in another region, which settings to use.
+fn failure(what: &str, resp: &mut Response) -> anyhow::Error {
+    let status = resp.status().as_u16();
+    let region = resp
+        .headers()
+        .get("x-amz-bucket-region")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let body = resp.body_mut().read_to_string().unwrap_or_default();
+    s3_error(what, status, &body, region.as_deref())
+}
+
+fn s3_error(what: &str, status: u16, body: &str, region: Option<&str>) -> anyhow::Error {
     let code = body
         .split("<Code>")
         .nth(1)
         .and_then(|s| s.split("</Code>").next())
         .unwrap_or("");
-    anyhow::anyhow!("{what}: HTTP {status} {code}")
+    let wrong_region = matches!(status, 301 | 307 | 400)
+        || matches!(code, "PermanentRedirect" | "AuthorizationHeaderMalformed");
+    match region {
+        Some(r) if wrong_region => anyhow::anyhow!(
+            "{what}: HTTP {status} {code}: the bucket is in region {r}; set Region to {r} \
+             and Endpoint to https://s3.{r}.amazonaws.com"
+        ),
+        _ => anyhow::anyhow!("{what}: HTTP {status} {code}"),
+    }
 }
 
 impl BlobStore for S3Store {
@@ -225,10 +302,8 @@ impl BlobStore for S3Store {
             .put_object(Some(&self.credentials), key)
             .sign(SIGNED_FOR);
         let mut resp = self.agent.put(url.as_str()).send(data)?;
-        let status = resp.status().as_u16();
-        if status / 100 != 2 {
-            let body = resp.body_mut().read_to_string().unwrap_or_default();
-            return Err(s3_error("uploading to the bucket", status, &body));
+        if !resp.status().is_success() {
+            return Err(failure("uploading to the bucket", &mut resp));
         }
         Ok(())
     }
@@ -240,13 +315,11 @@ impl BlobStore for S3Store {
             .get_object(Some(&self.credentials), key)
             .sign(SIGNED_FOR);
         let mut resp = self.agent.get(url.as_str()).call()?;
-        let status = resp.status().as_u16();
-        if status == 404 {
+        if resp.status().as_u16() == 404 {
             return Ok(None);
         }
-        if status / 100 != 2 {
-            let body = resp.body_mut().read_to_string().unwrap_or_default();
-            return Err(s3_error("downloading from the bucket", status, &body));
+        if !resp.status().is_success() {
+            return Err(failure("downloading from the bucket", &mut resp));
         }
         // Messages are small; refuse anything absurd.
         let data = resp
@@ -269,15 +342,14 @@ impl BlobStore for S3Store {
             }
             let url = action.sign(SIGNED_FOR);
             let mut resp = self.agent.get(url.as_str()).call()?;
-            let status = resp.status().as_u16();
+            if !resp.status().is_success() {
+                return Err(failure("listing the bucket", &mut resp));
+            }
             let body = resp
                 .body_mut()
                 .with_config()
                 .limit(8 << 20)
                 .read_to_string()?;
-            if status / 100 != 2 {
-                return Err(s3_error("listing the bucket", status, &body));
-            }
             let parsed = rusty_s3::actions::ListObjectsV2::parse_response(&body)
                 .map_err(|e| anyhow::anyhow!("unexpected listing from the bucket: {e}"))?;
             out.extend(parsed.contents.into_iter().map(|c| c.key));
@@ -296,10 +368,8 @@ impl BlobStore for S3Store {
             .delete_object(Some(&self.credentials), key)
             .sign(SIGNED_FOR);
         let mut resp = self.agent.delete(url.as_str()).call()?;
-        let status = resp.status().as_u16();
-        if status / 100 != 2 && status != 404 {
-            let body = resp.body_mut().read_to_string().unwrap_or_default();
-            return Err(s3_error("deleting from the bucket", status, &body));
+        if !resp.status().is_success() && resp.status().as_u16() != 404 {
+            return Err(failure("deleting from the bucket", &mut resp));
         }
         Ok(())
     }
@@ -610,6 +680,59 @@ mod tests {
         for dir in [&store, &desktop.dir, &phone.dir, &mallory.dir] {
             let _ = fs::remove_dir_all(dir);
         }
+    }
+
+    #[test]
+    fn bucket_names_are_cleaned_and_checked() {
+        for ok in [
+            "leakingmemory-ghvisualize",
+            "arn:aws:s3:::leakingmemory-ghvisualize",
+            "s3://leakingmemory-ghvisualize/",
+            "  leakingmemory-ghvisualize  ",
+        ] {
+            assert_eq!(
+                bucket_name(ok).unwrap(),
+                "leakingmemory-ghvisualize",
+                "{ok}"
+            );
+        }
+        for bad in [
+            "My_Bucket",
+            "ab",
+            "-x-bucket",
+            "bucket/path",
+            "https://example.com/b",
+        ] {
+            assert!(bucket_name(bad).is_err(), "{bad}");
+        }
+        // The ARN from the console works end to end.
+        let config = S3Config {
+            endpoint: "https://s3.us-east-1.amazonaws.com".into(),
+            region: "us-east-1".into(),
+            bucket: "arn:aws:s3:::leakingmemory-ghvisualize".into(),
+            path_style: false,
+            access_key: "AKIDEXAMPLE".into(),
+            secret_key: "secret".into(),
+        };
+        assert!(S3Store::new(&config).is_ok());
+        let with_path = S3Config {
+            endpoint: "https://s3.us-east-1.amazonaws.com/leakingmemory-ghvisualize".into(),
+            ..config
+        };
+        let err = S3Store::new(&with_path).err().unwrap().to_string();
+        assert!(err.contains("without a path"), "{err}");
+    }
+
+    #[test]
+    fn a_bucket_in_another_region_says_which() {
+        let body = "<Error><Code>PermanentRedirect</Code><Message>…</Message></Error>";
+        let e = s3_error("listing the bucket", 301, body, Some("us-east-2")).to_string();
+        assert!(e.contains("PermanentRedirect"), "{e}");
+        assert!(e.contains("set Region to us-east-2"), "{e}");
+        assert!(e.contains("https://s3.us-east-2.amazonaws.com"), "{e}");
+        let denied = "<Error><Code>AccessDenied</Code></Error>";
+        let e = s3_error("listing the bucket", 403, denied, Some("us-east-2")).to_string();
+        assert_eq!(e, "listing the bucket: HTTP 403 AccessDenied");
     }
 
     #[test]

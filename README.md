@@ -252,6 +252,16 @@ the recipient's current receiving key (HKDF-SHA256, ChaCha20-Poly1305) and
 signed by the sender's instance key; the recipient checks the signature
 against the sender's pinned key before decrypting (see `src/sealed.rs`).
 
+**Settings → Phone pairing…** sets up the bucket (kept in `instance/s3.json`,
+readable only by you; **Test connection** writes, lists, reads and deletes a
+test object) and shows a pairing QR code. It holds the bucket details, a fresh
+folder for the pairing, this desktop's fingerprint, a one-time secret and,
+optionally, bucket keys for the phone (best limited to that folder). The
+phone checks the desktop's full key in the bucket against the fingerprint and
+answers with a request only the code's secret can make. You trust the phone
+after comparing its fingerprint on both screens; paired phones are kept in
+`instance/peers.json`.
+
 ## Installing
 
 ```sh

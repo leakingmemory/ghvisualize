@@ -10,6 +10,7 @@ mod app;
 mod conversation_ui;
 mod diff_window;
 mod merge_dialog;
+mod pairing_ui;
 mod pr_dialog;
 mod question_ui;
 mod repo_browser;
@@ -18,8 +19,8 @@ mod tasks;
 // The shared modules live in the library, so `crate::model` and friends keep
 // working in the app's own modules.
 use ghvisualize::{
-    agent, backend, config, conversation, diff, instance_key, merge, model, presence, question,
-    review, stack,
+    agent, backend, config, conversation, diff, dropbox, instance_key, merge, model, pairing,
+    presence, question, review, sealed, stack,
 };
 
 /// Desktop file id of the running package: `<id>.desktop` in Flatpak,

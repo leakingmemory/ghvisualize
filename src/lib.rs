@@ -14,6 +14,7 @@ pub mod dropbox;
 pub mod instance_key;
 pub mod merge;
 pub mod model;
+pub mod pairing;
 pub mod presence;
 pub mod question;
 pub mod review;
