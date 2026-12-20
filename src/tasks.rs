@@ -25,6 +25,25 @@ const SCAN_EVERY: Duration = Duration::from_secs(2);
 /// How often GitHub is asked whether a task's pull request was reviewed,
 /// merged or closed outside ghvisualize.
 const CHECK_EVERY: Duration = Duration::from_secs(300);
+/// How high the list may grow before it scrolls, by default, as a share of
+/// the window's height.
+const DEFAULT_SHARE: f32 = 0.4;
+/// The most of the window's height the list may be dragged to.
+const MAX_SHARE: f32 = 0.75;
+/// The least the list may be dragged to (about two rows).
+const MIN_HEIGHT: f32 = 48.0;
+
+/// How high the list may grow before it scrolls in a window `window` points
+/// high: the height the user dragged it to (`chosen`) or the default share
+/// of the window, kept between [`MIN_HEIGHT`] and [`MAX_SHARE`] of the window,
+/// in whole points.
+fn list_limit(chosen: Option<f32>, window: f32) -> f32 {
+    let max = (window * MAX_SHARE).max(MIN_HEIGHT);
+    chosen
+        .unwrap_or(window * DEFAULT_SHARE)
+        .clamp(MIN_HEIGHT, max)
+        .round()
+}
 
 #[derive(Clone)]
 pub struct Task {
@@ -68,6 +87,25 @@ pub struct TaskList {
     pub conversations: ConversationTasks,
     /// A new question arrived; the window should ask for attention.
     attention: bool,
+    /// How high the list may grow before it scrolls, as the user dragged
+    /// it; `None` for the default share of the window.
+    pub list_height: Option<f32>,
+    /// The user changed `list_height`; it should be saved.
+    resized: bool,
+    /// Where the list was drawn in this pass and the height of its rows;
+    /// `None` while it is collapsed.
+    list: Option<(egui::Rect, f32)>,
+    /// The panel's height without the list, and the height of the list's
+    /// rows (`None` while collapsed), as measured in the last pass.
+    measured: Option<(f32, Option<f32>)>,
+    /// The frame in which a pass was last discarded to lay the panel out
+    /// again.
+    discarded_in: Option<u64>,
+    /// What the panel was last corrected for (row height and limit, in
+    /// whole points), and how many more corrections that may still get: if
+    /// the measured and the given height never agree, the panel must not
+    /// repaint frame after frame.
+    settle: Option<((Option<i32>, i32), u8)>,
 }
 
 impl TaskList {
@@ -99,6 +137,11 @@ impl TaskList {
     /// True once after a new question arrived.
     pub fn take_attention(&mut self) -> bool {
         std::mem::take(&mut self.attention)
+    }
+
+    /// True once after the user changed the list's height.
+    pub fn take_resized(&mut self) -> bool {
+        std::mem::take(&mut self.resized)
     }
 
     /// The question, conversation and compose dialogs, when open.
@@ -187,8 +230,80 @@ impl TaskList {
         }
     }
 
-    /// The task list; returns what the user asked to do.
-    pub fn show(&mut self, ui: &mut egui::Ui, monitored: &[RepoEntry]) -> Option<TaskAction> {
+    /// The task panel at the top of the window; returns what the user asked
+    /// to do. The panel is as high as its contents, the list growing up to
+    /// its limit before it scrolls. Dragging the panel's bottom edge changes
+    /// the limit, double-clicking it goes back to the default.
+    pub fn panel(&mut self, ui: &mut egui::Ui, monitored: &[RepoEntry]) -> Option<TaskAction> {
+        let ctx = ui.ctx().clone();
+        let limit = list_limit(self.list_height, ctx.content_rect().height());
+        // A panel is laid out in the room it had in the last frame, which
+        // would keep the list as high as it was; give it the height its
+        // contents had in the last pass instead, with the list at its limit.
+        let height = match self.measured {
+            Some((fixed, rows)) => fixed + rows.map_or(0.0, |r| r.min(limit)),
+            // A guess, corrected right below.
+            None => limit,
+        };
+        // The list is as high as its rows were, up to the limit, even when
+        // the panel was given less room.
+        let list_min = self
+            .measured
+            .and_then(|(_, rows)| rows)
+            .map_or(0.0, |rows| rows.min(limit));
+        let shown = egui::Panel::top("review-tasks")
+            .exact_size(height)
+            .show(ui, |ui| {
+                let top = ui.max_rect().top();
+                let contents = ui.scope(|ui| self.show(ui, monitored, limit, list_min));
+                (contents.inner, top, contents.response.rect.bottom() - top)
+            });
+        let (action, top, contents) = shown.inner;
+        let panel = shown.response.rect;
+        // The height the contents need, whatever height they were given:
+        // their own height plus the panel's margin above and (the same)
+        // below them.
+        let wanted = contents + 2.0 * (top - panel.top());
+        let list_height = self.list.map_or(0.0, |(r, _)| r.height());
+        let fixed = wanted - list_height;
+        // Never lay the panel out from a nonsensical measurement.
+        self.measured =
+            (fixed.is_finite() && fixed >= 0.0).then(|| (fixed, self.list.map(|(_, rows)| rows)));
+        // Corrections are allowed again only when the rows or the limit
+        // change, so a height that never quite settles cannot keep the app
+        // repainting (and busy) forever.
+        let key = (
+            self.list.map(|(_, rows)| rows.round() as i32),
+            limit.round() as i32,
+        );
+        let left = match self.settle {
+            Some((k, left)) if k == key => left,
+            _ => 3,
+        };
+        if (wanted - height).abs() > 0.5 && left > 0 {
+            self.settle = Some((key, left - 1));
+            // Rows came or went: lay the frame out again rather than show the
+            // panel cut off or with a gap, though not frame after frame.
+            let frame = ctx.cumulative_frame_nr();
+            if self.discarded_in.is_some_and(|f| f + 1 >= frame) {
+                ctx.request_repaint();
+            } else {
+                self.discarded_in = Some(frame);
+                ctx.request_discard("task list changed height");
+            }
+        }
+        self.resize_handle(ui, panel);
+        action
+    }
+
+    /// The task list in the panel, with the list at most `limit` high.
+    fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        monitored: &[RepoEntry],
+        limit: f32,
+        list_min: f32,
+    ) -> Option<TaskAction> {
         let mut action = None;
         let mut discard = None;
         let now = SystemTime::now()
@@ -215,13 +330,15 @@ impl TaskList {
                 .on_hover_text(
                     "Questions agents asked with ghvisualize-agent ask, and reviews they \
                      prepared that wait for your decision. Nothing is posted until you \
-                     submit it.",
+                     submit it.\n\nDrag the bottom edge of the panel to make the list \
+                     taller or shorter; double-click the edge for the default height.",
                 )
                 .clicked()
             {
                 self.expanded = !self.expanded;
             }
         });
+        self.list = None;
         if !self.expanded {
             return None;
         }
@@ -250,9 +367,15 @@ impl TaskList {
         }
         let questions = &mut self.questions;
         let conversations = &mut self.conversations;
-        egui::ScrollArea::vertical()
+        // Where the list starts: the room it takes in the layout is measured
+        // from here (its inner rect does not shrink with few rows).
+        let list_top = ui.cursor().top();
+        let list = egui::ScrollArea::vertical()
             .id_salt("review-tasks")
-            .max_height(220.0)
+            .max_height(limit)
+            // As high as its rows up to the limit, whatever room the panel
+            // has, so its height can be measured.
+            .min_scrolled_height(list_min)
             .show(ui, |ui| {
                 conversations.rows(ui);
                 if let Some(QuestionAction::OpenPr(r, n)) = questions.rows(ui, monitored) {
@@ -343,6 +466,10 @@ impl TaskList {
                     });
                 }
             });
+        let taken = ui.min_rect().bottom() - list_top;
+        let mut rect = list.inner_rect;
+        rect.set_height(taken.max(0.0));
+        self.list = Some((rect, list.content_size.y));
         if let Some(path) = discard {
             self.confirm_discard = None;
             match std::fs::remove_file(&path) {
@@ -352,5 +479,113 @@ impl TaskList {
             self.scanned = None;
         }
         action
+    }
+
+    /// The bottom edge of the task panel, which was drawn at `panel` in the
+    /// parent `ui`: dragging it sets how high the list may grow, and a
+    /// double-click goes back to the default.
+    fn resize_handle(&mut self, ui: &egui::Ui, panel: egui::Rect) {
+        let Some((list, _)) = self.list else {
+            return;
+        };
+        let id = egui::Id::unique("review-tasks-resize");
+        let grab = ui.style().interaction.resize_grab_radius_side;
+        let edge = egui::Rect::from_x_y_ranges(
+            panel.x_range(),
+            panel.bottom() - grab..=panel.bottom() + grab,
+        );
+        let response = ui
+            .interact(edge, id, egui::Sense::click_and_drag())
+            .on_hover_and_drag_cursor(egui::CursorIcon::ResizeVertical);
+        if response.double_clicked() {
+            self.list_height = None;
+            self.resized = true;
+        } else if response.dragged() || response.drag_stopped() {
+            if let Some(pointer) = response.interact_pointer_pos() {
+                // The panel's bottom edge follows the pointer.
+                let wanted = list.height() + pointer.y - panel.bottom();
+                let window = ui.ctx().content_rect().height();
+                self.list_height = Some(list_limit(Some(wanted), window));
+            }
+            // Saved once, when the edge is let go.
+            self.resized |= response.drag_stopped();
+        }
+        let state = egui::HighlightState::from(&response);
+        let stroke = ui.resize_line_stroke(id, state, egui::Stroke::NONE);
+        if stroke.width > 0.0 {
+            ui.painter()
+                .hline(panel.x_range(), panel.bottom() - 0.5 * stroke.width, stroke);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn list_limit_defaults_to_a_share_of_the_window() {
+        assert_eq!(list_limit(None, 1000.0), 400.0);
+        assert_eq!(list_limit(None, 600.0), 240.0);
+        // Never below the minimum, even in a tiny window.
+        assert_eq!(list_limit(None, 50.0), MIN_HEIGHT);
+    }
+
+    #[test]
+    fn list_limit_keeps_a_chosen_height_within_bounds() {
+        assert_eq!(list_limit(Some(300.0), 1000.0), 300.0);
+        assert_eq!(list_limit(Some(10.0), 1000.0), MIN_HEIGHT);
+        assert_eq!(list_limit(Some(5000.0), 1000.0), 750.0);
+        // A height chosen in a larger window shrinks with the window.
+        assert_eq!(list_limit(Some(700.0), 600.0), 450.0);
+        // Whole points, so the panel's height comes out the same each frame.
+        assert_eq!(list_limit(Some(123.4), 1000.0), 123.0);
+    }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+
+    /// The panel, laid out frame after frame without a window: it must
+    /// leave the rest of the window where it belongs (a broken measurement
+    /// once laid the panel out with a negative height, which blanked the
+    /// whole window) and settle, not repaint forever.
+    #[test]
+    fn panel_lays_out_and_settles() {
+        let ctx = egui::Context::default();
+        let mut tasks = TaskList::new();
+        let mut tops = Vec::new();
+        let mut idle = false;
+        for frame in 0..6 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1200.0, 800.0),
+                )),
+                time: Some(frame as f64),
+                ..Default::default()
+            };
+            let mut central = egui::Rect::NOTHING;
+            let mut out = ctx.run_ui(input, |ui| {
+                tasks.panel(ui, &[]);
+                central = egui::CentralPanel::default()
+                    .show(ui, |ui| ui.label("central"))
+                    .response
+                    .rect;
+            });
+            out.textures_delta.clear();
+            let (fixed, _) = tasks.measured.expect("measured");
+            assert!(fixed.is_finite() && fixed > 0.0, "fixed part {fixed}");
+            assert!(central.top() > 0.0 && central.top() < 400.0, "{central:?}");
+            tops.push(central.top());
+            idle = out
+                .viewport_output
+                .values()
+                .all(|v| v.repaint_delay > std::time::Duration::from_secs(1));
+        }
+        // The same layout every frame, and nothing left to repaint.
+        assert!(tops.windows(2).all(|w| w[0] == w[1]), "{tops:?}");
+        assert!(idle);
     }
 }

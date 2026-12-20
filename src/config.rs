@@ -17,6 +17,11 @@ pub struct Config {
     /// Run `git fetch` in local clones on refresh.
     #[serde(default)]
     pub git_fetch: bool,
+    /// How high the task list in the main window may grow before it scrolls,
+    /// in points, as the user last dragged it; `None` for the default (a
+    /// share of the window's height).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_list_height: Option<f32>,
 }
 
 fn default_interval() -> u32 {
@@ -29,6 +34,7 @@ impl Default for Config {
             repos: Vec::new(),
             refresh_minutes: default_interval(),
             git_fetch: false,
+            task_list_height: None,
         }
     }
 }
@@ -95,5 +101,26 @@ impl Config {
         }
         std::fs::write(&path, serde_json::to_string_pretty(self)?)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn task_list_height_is_optional() {
+        // Configurations written before the setting existed still load.
+        let c: Config = serde_json::from_str(r#"{"repos":[],"refresh_minutes":5}"#).unwrap();
+        assert_eq!(c.task_list_height, None);
+        // The default is not written out, a chosen height is.
+        let json = serde_json::to_string(&Config::default()).unwrap();
+        assert!(!json.contains("task_list_height"));
+        let c = Config {
+            task_list_height: Some(300.0),
+            ..Config::default()
+        };
+        let back: Config = serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
+        assert_eq!(back.task_list_height, Some(300.0));
     }
 }

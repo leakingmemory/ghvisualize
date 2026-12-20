@@ -115,6 +115,7 @@ impl App {
             agents: AgentsView::default(),
             pairing: PairingWindow::default(),
         };
+        app.tasks.list_height = app.config.task_list_height;
         // This installation's identity, created on first start.
         app.about.instance_key = Some(
             instance_key::InstanceKey::load_or_create()
@@ -1136,9 +1137,11 @@ impl eframe::App for App {
             self.open_pr(repo, n, false, ctx);
         }
         if !self.tasks.is_empty() {
-            let action = egui::Panel::top("review-tasks")
-                .show(ui, |ui| self.tasks.show(ui, &self.config.repos))
-                .inner;
+            let action = self.tasks.panel(ui, &self.config.repos);
+            if self.tasks.take_resized() {
+                self.config.task_list_height = self.tasks.list_height;
+                self.save();
+            }
             match action {
                 Some(TaskAction::Review(t)) => self.open_pr(t.repo, t.number, false, ctx),
                 Some(TaskAction::Submit(t)) => self.open_pr(t.repo, t.number, true, ctx),
