@@ -111,7 +111,10 @@ fn attachments_ui(ui: &mut egui::Ui, files: &mut Vec<String>, picking: bool) -> 
 /// Add picked files, as full paths, skipping ones already attached.
 fn add_files(files: &mut Vec<String>, picked: Vec<PathBuf>) {
     for p in picked {
-        let p = std::path::absolute(&p).unwrap_or(p).to_string_lossy().into_owned();
+        let p = std::path::absolute(&p)
+            .unwrap_or(p)
+            .to_string_lossy()
+            .into_owned();
         if !files.contains(&p) {
             files.push(p);
         }

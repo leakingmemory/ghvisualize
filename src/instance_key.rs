@@ -84,7 +84,11 @@ impl InstanceKey {
             // Two processes (the app and ghvisualize-agent) may start at once:
             // write a temporary file, then link it into place, which fails if
             // the other got there first. Then use whichever key won.
-            let tmp = dir.join(format!(".instance_key.{}.tmp", std::process::id()));
+            // The temporary name is unique per call, not just per process:
+            // threads of one process may race here too.
+            static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let tmp = dir.join(format!(".instance_key.{}.{seq}.tmp", std::process::id()));
             write_private(&tmp, key.private_text().as_bytes())?;
             let linked = fs::hard_link(&tmp, &path);
             let _ = fs::remove_file(&tmp);
