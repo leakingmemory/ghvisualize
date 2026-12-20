@@ -443,6 +443,9 @@ fn describe(c: &Conversation, full: bool) -> String {
         for l in m.body.lines() {
             let _ = writeln!(out, "    {l}");
         }
+        for a in &m.attachments {
+            let _ = writeln!(out, "    attached: {a}");
+        }
     }
     if full {
         // Questions agents asked the user while working on it (ask --task).

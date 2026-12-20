@@ -7,6 +7,7 @@
 
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::SystemTime;
 
 use eframe::egui::{self, Color32, RichText};
@@ -31,6 +32,10 @@ struct Compose {
     repo: Option<RepoEntry>,
     pr: String,
     refs: String,
+    /// Attached files, full paths.
+    files: Vec<String>,
+    /// The "Attach files…" button was pressed this frame.
+    pick: bool,
     error: Option<String>,
 }
 
@@ -38,7 +43,79 @@ struct View {
     path: PathBuf,
     id: String,
     follow_up: String,
+    files: Vec<String>,
+    pick: bool,
     error: Option<String>,
+}
+
+/// The open file picker, and which dialog asked for it.
+struct Picker {
+    for_compose: bool,
+    rx: Receiver<Vec<PathBuf>>,
+}
+
+/// Where the file picker starts: the screenshots folder if there is one,
+/// else the pictures folder, else the home directory.
+fn picker_start() -> Option<PathBuf> {
+    let dirs = directories::UserDirs::new()?;
+    let pictures = dirs.picture_dir().map(PathBuf::from);
+    if let Some(p) = &pictures {
+        let shots = p.join("Screenshots");
+        if shots.is_dir() {
+            return Some(shots);
+        }
+    }
+    pictures.or_else(|| Some(dirs.home_dir().to_path_buf()))
+}
+
+/// Open the native file picker on a worker thread; the chosen files (full
+/// paths, none if cancelled) come back through the receiver.
+fn open_picker(ctx: &egui::Context) -> Receiver<Vec<PathBuf>> {
+    let (tx, rx) = mpsc::channel();
+    let ctx = ctx.clone();
+    std::thread::spawn(move || {
+        let mut dialog = rfd::FileDialog::new().set_title("Attach files");
+        if let Some(dir) = picker_start() {
+            dialog = dialog.set_directory(dir);
+        }
+        let files = dialog.pick_files().unwrap_or_default();
+        let _ = tx.send(files);
+        ctx.request_repaint();
+    });
+    rx
+}
+
+/// The attached files, each with a button to remove it, and the button that
+/// opens the picker. Returns true when the picker should open.
+fn attachments_ui(ui: &mut egui::Ui, files: &mut Vec<String>, picking: bool) -> bool {
+    let mut remove = None;
+    for (i, f) in files.iter().enumerate() {
+        ui.horizontal(|ui| {
+            if ui.small_button("✕").on_hover_text("Remove").clicked() {
+                remove = Some(i);
+            }
+            ui.label(RichText::new(format!("📎 {f}")).monospace());
+        });
+    }
+    if let Some(i) = remove {
+        files.remove(i);
+    }
+    ui.add_enabled(!picking, egui::Button::new("📎 Attach files…"))
+        .on_hover_text(
+            "Pick files or screenshots to send along. The agent gets their full paths and reads \
+             them where they are.",
+        )
+        .clicked()
+}
+
+/// Add picked files, as full paths, skipping ones already attached.
+fn add_files(files: &mut Vec<String>, picked: Vec<PathBuf>) {
+    for p in picked {
+        let p = std::path::absolute(&p).unwrap_or(p).to_string_lossy().into_owned();
+        if !files.contains(&p) {
+            files.push(p);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -50,6 +127,7 @@ pub struct ConversationTasks {
     scanned_once: bool,
     compose: Option<Compose>,
     view: Option<View>,
+    picker: Option<Picker>,
     pub error: Option<String>,
 }
 
@@ -114,6 +192,8 @@ impl ConversationTasks {
                 .map(FileRef::display)
                 .collect::<Vec<_>>()
                 .join(" "),
+            files: Vec::new(),
+            pick: false,
             error: None,
         });
     }
@@ -123,6 +203,8 @@ impl ConversationTasks {
             path,
             id,
             follow_up: String::new(),
+            files: Vec::new(),
+            pick: false,
             error: None,
         });
     }
@@ -228,11 +310,57 @@ impl ConversationTasks {
         ctx: &egui::Context,
         monitored: &[RepoEntry],
     ) -> Option<ConversationAction> {
+        self.collect_picked();
         self.compose_dialog(ctx, monitored);
-        self.view_dialog(ctx, monitored)
+        let action = self.view_dialog(ctx, monitored);
+        // A dialog asked for the file picker this frame.
+        if self.picker.is_none() {
+            let want = if self.compose.as_ref().is_some_and(|c| c.pick) {
+                Some(true)
+            } else if self.view.as_ref().is_some_and(|v| v.pick) {
+                Some(false)
+            } else {
+                None
+            };
+            if let Some(for_compose) = want {
+                self.picker = Some(Picker {
+                    for_compose,
+                    rx: open_picker(ctx),
+                });
+            }
+        }
+        if let Some(c) = self.compose.as_mut() {
+            c.pick = false;
+        }
+        if let Some(v) = self.view.as_mut() {
+            v.pick = false;
+        }
+        action
+    }
+
+    /// Hand the files picked in the file picker to the dialog that asked.
+    fn collect_picked(&mut self) {
+        let Some(p) = &self.picker else {
+            return;
+        };
+        let picked = match p.rx.try_recv() {
+            Ok(files) => files,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => Vec::new(),
+        };
+        let for_compose = p.for_compose;
+        self.picker = None;
+        if for_compose {
+            if let Some(c) = self.compose.as_mut() {
+                add_files(&mut c.files, picked);
+            }
+        } else if let Some(v) = self.view.as_mut() {
+            add_files(&mut v.files, picked);
+        }
     }
 
     fn compose_dialog(&mut self, ctx: &egui::Context, monitored: &[RepoEntry]) {
+        let picking = self.picker.is_some();
         let Some(f) = self.compose.as_mut() else {
             return;
         };
@@ -330,6 +458,8 @@ impl ConversationTasks {
                         ui.end_row();
                     }
                 });
+            ui.add_space(4.0);
+            f.pick = attachments_ui(ui, &mut f.files, picking);
             if let Some(e) = &f.error {
                 ui.colored_label(RED, e);
             }
@@ -380,7 +510,7 @@ impl ConversationTasks {
             }))
         })();
         let result = built.and_then(|context| {
-            conversation::create(f.kind, &f.title, &f.to, context, &f.message)
+            conversation::create(f.kind, &f.title, &f.to, context, &f.message, &f.files)
                 .map_err(|e| format!("{e:#}"))
         });
         match result {
@@ -406,6 +536,7 @@ impl ConversationTasks {
         ctx: &egui::Context,
         monitored: &[RepoEntry],
     ) -> Option<ConversationAction> {
+        let picking = self.picker.is_some();
         let v = self.view.as_mut()?;
         // Shown from the file, so replies appear while the dialog is open.
         let Some(c) = self
@@ -517,10 +648,15 @@ impl ConversationTasks {
                                     };
                                 }
                             });
-                            if !m.body.is_empty() {
+                            if !m.body.is_empty() || !m.attachments.is_empty() {
                                 egui::Frame::group(ui.style()).show(ui, |ui| {
                                     ui.set_width(ui.available_width());
-                                    ui.label(&m.body);
+                                    if !m.body.is_empty() {
+                                        ui.label(&m.body);
+                                    }
+                                    for a in &m.attachments {
+                                        ui.label(RichText::new(format!("📎 {a}")).monospace());
+                                    }
                                 });
                             }
                             ui.add_space(4.0);
@@ -546,12 +682,14 @@ impl ConversationTasks {
                         .desired_rows(3)
                         .desired_width(f32::INFINITY),
                 );
+                v.pick = attachments_ui(ui, &mut v.files, picking);
                 if let Some(e) = &v.error {
                     ui.colored_label(RED, e);
                 }
                 ui.horizontal(|ui| {
+                    let can_send = !v.follow_up.trim().is_empty() || !v.files.is_empty();
                     send = ui
-                        .add_enabled(!v.follow_up.trim().is_empty(), egui::Button::new("Send"))
+                        .add_enabled(can_send, egui::Button::new("Send"))
                         .clicked();
                     dismiss = ui
                         .button("Dismiss")
@@ -575,13 +713,15 @@ impl ConversationTasks {
         }
         if send {
             let text = v.follow_up.clone();
+            let files = v.files.clone();
             let r = conversation::update(&v.path, |c| {
-                c.add(Author::User, "", &text);
+                c.add_with_files(&text, &files);
                 Ok(())
             });
             match r {
                 Ok(()) => {
                     v.follow_up.clear();
+                    v.files.clear();
                     v.error = None;
                     self.scan();
                 }

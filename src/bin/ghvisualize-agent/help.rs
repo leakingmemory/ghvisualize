@@ -176,7 +176,9 @@ Usage:
 Prints every message of a conversation, oldest first, in the format of
 `inbox`, then any questions agents asked the user about it (`ask --task`)
 as \"question <ID> (<status>: <answer>): <title>\"; an agent's report on a task is shown as \"<agent> reports DONE\" or
-\"reports NOT DONE\". Reading marks the user's messages as seen, which the
+\"reports NOT DONE\". Files the user attached to a message follow it, one
+per line, as \"attached: <full path>\"; they are on this machine (a
+screenshot, a log, ...): read them from there. Reading marks the user's messages as seen, which the
 user sees in the ghvisualize window. Take the conversation first (`take`)
 when other agents may be working too.
 
@@ -186,7 +188,8 @@ when other agents may be working too.
    \"context\": {\"host\", \"owner\", \"name\", \"path\", \"pr\",
                \"refs\": [{\"path\", \"start_line\", \"line\"}]},
    \"messages\": [{\"from\": \"user\"|\"agent\", \"name\", \"body\", \"at\",
-                 \"seen_at\", \"report\": \"done\"|\"failed\"}],
+                 \"seen_at\", \"report\": \"done\"|\"failed\",
+                 \"attachments\": [\"<full path>\", ...]}],
    \"created_at\"}
   (absent parts are left out).
 

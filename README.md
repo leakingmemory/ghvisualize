@@ -181,8 +181,12 @@ The other way round, **Agent → Ask an agent…** either asks a question
 (the agent replies) or gives a task (the agent does the work and reports
 when it is done; the dialog closes and you carry on). Either can be
 addressed to one agent by name and be about a repository, pull request and
-files and lines. Agents serving ghvisualize pick them up; several can work
-side by side, since `take` lets exactly one of them claim each item:
+files and lines. **📎 Attach files…** picks files or screenshots (the
+picker opens in your screenshots folder) to send along, with the first
+message or a follow-up; the agent gets their full paths (`attached: <path>`
+in `read`) and reads them where they are. Agents serving ghvisualize pick
+them up; several can work side by side, since `take` lets exactly one of
+them claim each item:
 
 ```sh
 ghvisualize-agent inbox --from my-agent --wait --timeout 500   # exit 0: something to do

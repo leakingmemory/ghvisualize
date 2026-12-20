@@ -115,6 +115,10 @@ pub struct Message {
     /// For an agent's report on a task: how it ended.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub report: Option<Report>,
+    /// Files the user attached, as full paths. The files stay where they are;
+    /// an agent reads them from there.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<String>,
 }
 
 impl Conversation {
@@ -148,7 +152,14 @@ impl Conversation {
             at: now_utc(),
             seen_at: None,
             report: None,
+            attachments: Vec::new(),
         });
+    }
+
+    /// Add a user message with files attached (full paths).
+    pub fn add_with_files(&mut self, body: &str, attachments: &[String]) {
+        self.add(Author::User, "", body);
+        self.messages.last_mut().expect("just added").attachments = attachments.to_vec();
     }
 
     /// The report that ends the conversation's current turn, if the last
@@ -255,6 +266,7 @@ pub fn create(
     to: &str,
     context: Option<QuestionContext>,
     first: &str,
+    attachments: &[String],
 ) -> Result<String> {
     if first.trim().is_empty() {
         bail!("the message is empty");
@@ -285,7 +297,7 @@ pub fn create(
         created_at: now_utc(),
         ..Conversation::default()
     };
-    c.add(Author::User, "", first);
+    c.add_with_files(first, attachments);
     save(&path, &mut c)?;
     Ok(id)
 }
@@ -317,6 +329,24 @@ fn list_in(dir: &Path) -> Vec<(PathBuf, Conversation)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn attachments_are_kept_and_optional() {
+        let mut c = Conversation::default();
+        c.add_with_files("See this", &["/home/u/Pictures/shot.png".to_string()]);
+        c.add(Author::Agent, "bot", "Seen.");
+        let json = serde_json::to_string(&c).unwrap();
+        // Messages without files leave the field out.
+        assert_eq!(json.matches("\"attachments\"").count(), 1);
+        let back: Conversation = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.messages[0].attachments, ["/home/u/Pictures/shot.png"]);
+        assert!(back.messages[1].attachments.is_empty());
+        // Files written before attachments existed still load.
+        let old: Message =
+            serde_json::from_str(r#"{"from":"user","body":"hi","at":"2026-01-01T00:00:00Z"}"#)
+                .unwrap();
+        assert!(old.attachments.is_empty());
+    }
 
     #[test]
     fn takes_turns() {
