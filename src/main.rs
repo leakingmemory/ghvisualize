@@ -8,6 +8,7 @@ mod about;
 mod agents_ui;
 mod app;
 mod conversation_ui;
+mod copy_ui;
 mod diff_window;
 mod limits_ui;
 mod merge_dialog;

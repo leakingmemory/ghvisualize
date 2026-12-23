@@ -10,6 +10,7 @@ use std::time::SystemTime;
 
 use eframe::egui::{self, Color32, RichText};
 
+use crate::copy_ui;
 use crate::model::RepoEntry;
 use crate::question::{self, FileRef, Question, Status, TextAnswer};
 
@@ -183,14 +184,25 @@ impl QuestionTasks {
         let mut submit: Option<Status> = None;
         let response =
             egui::Modal::new(egui::Id::unique(("answer-question", &form.q.id))).show(ctx, |ui| {
+                copy_ui::selectable(ui);
                 ui.set_width(680.0);
                 let q = &form.q;
-                ui.heading(&q.title);
+                copy_ui::label(
+                    ui,
+                    RichText::new(&q.title).heading(),
+                    "Copy title",
+                    &q.title,
+                );
                 let mut meta = format!("{} · asked {}", q.id, q.created_at);
                 if !q.asked_by.is_empty() {
                     meta.push_str(&format!(" by {}", q.asked_by));
                 }
-                ui.weak(meta);
+                ui.horizontal(|ui| {
+                    ui.weak(meta);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        copy_ui::button(ui, "Copy the question", &q.body)
+                    });
+                });
                 if let Some(t) = &q.task {
                     ui.weak(format!("Asked while working on your conversation {t}"));
                 }
@@ -198,7 +210,7 @@ impl QuestionTasks {
                     egui::CollapsingHeader::new("The agent's own note")
                         .id_salt(("question-note", &q.id))
                         .show(ui, |ui| {
-                            ui.weak(&q.note);
+                            copy_ui::label(ui, RichText::new(&q.note).weak(), "Copy note", &q.note);
                         });
                 }
                 if let Some(c) = &q.context {
@@ -219,10 +231,16 @@ impl QuestionTasks {
                     .id_salt("question-body")
                     .max_height(420.0)
                     .show(ui, |ui| {
-                        ui.label(&q.body);
+                        copy_ui::label(ui, &q.body, "Copy question", &q.body);
                         for (r, lines) in &form.snippets {
                             ui.add_space(6.0);
-                            ui.label(RichText::new(r.display()).monospace().strong());
+                            let path = r.display();
+                            copy_ui::label(
+                                ui,
+                                RichText::new(&path).monospace().strong(),
+                                "Copy",
+                                &path,
+                            );
                             match lines {
                                 Ok(lines) if lines.is_empty() => {
                                     ui.weak("(the whole file)");
@@ -234,8 +252,16 @@ impl QuestionTasks {
                                             format!("{n:>5}  {}\n", l.replace('\t', "    "))
                                         })
                                         .collect();
+                                    // Copying all of them leaves out the line numbers.
+                                    let code: String =
+                                        lines.iter().map(|(_, l)| format!("{l}\n")).collect();
                                     egui::Frame::group(ui.style()).show(ui, |ui| {
-                                        ui.label(RichText::new(text.trim_end()).monospace());
+                                        copy_ui::label(
+                                            ui,
+                                            RichText::new(text.trim_end()).monospace(),
+                                            "Copy the lines",
+                                            &code,
+                                        );
                                     });
                                 }
                                 Err(e) => {
@@ -248,14 +274,22 @@ impl QuestionTasks {
                 if !q.options.is_empty() {
                     for (i, o) in q.options.iter().enumerate() {
                         let label = RichText::new(&o.label).strong();
-                        if q.multiple {
+                        // The option's own text chooses it when clicked, so it
+                        // is copied from its right-click menu.
+                        let r = if q.multiple {
                             ui.checkbox(&mut form.chosen[i], label)
                         } else {
                             ui.radio_value(&mut form.choice, Some(i), label)
                         };
+                        copy_ui::menu(&r, "Copy option", &o.label);
                         if !o.description.is_empty() {
                             ui.indent(("desc", i), |ui| {
-                                ui.weak(&o.description);
+                                copy_ui::label(
+                                    ui,
+                                    RichText::new(&o.description).weak(),
+                                    "Copy",
+                                    &o.description,
+                                );
                             });
                         }
                     }
@@ -350,5 +384,107 @@ impl QuestionTasks {
             }
         }
         action
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::copy_ui::testing::{Harness, copied, part_of};
+    use egui::PointerButton::{Primary, Secondary};
+
+    const BODY: &str = "Should the release branch get the fix as well, or only master?";
+
+    /// The answer dialog for a question with two options and the lines it
+    /// is about.
+    fn answering() -> QuestionTasks {
+        let q = Question {
+            id: "q4".into(),
+            title: "Backport the fix?".into(),
+            body: BODY.into(),
+            options: vec![
+                question::Choice {
+                    label: "Backport it (recommended)".into(),
+                    description: "Cherry-pick onto release-2.x".into(),
+                },
+                question::Choice {
+                    label: "Master only".into(),
+                    description: String::new(),
+                },
+            ],
+            created_at: "2026-12-01T10:00:00Z".into(),
+            ..Default::default()
+        };
+        let lines = vec![
+            (10, "fn main() {".into()),
+            (11, "\trun();".into()),
+            (12, "}".into()),
+        ];
+        let file = FileRef {
+            path: "src/main.rs".into(),
+            start_line: Some(10),
+            line: Some(12),
+        };
+        QuestionTasks {
+            form: Some(AnswerForm {
+                path: PathBuf::from("/nonexistent/q4.json"),
+                chosen: vec![false; q.options.len()],
+                repo: None,
+                choice: None,
+                text: String::new(),
+                snippets: vec![(file, Ok(lines))],
+                error: None,
+                q,
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn part_of_the_question_is_selected_and_copied() {
+        let mut t = answering();
+        let mut show = |ctx: &egui::Context| {
+            t.dialog(ctx);
+        };
+        let mut h = Harness::new();
+        let (from, to) = part_of(h.find("Should the release", &mut show));
+        h.drag(from, to, &mut show);
+        let part = h.copy(&mut show).expect("Ctrl+C copies the selection");
+        assert!(
+            !part.is_empty() && part.len() < BODY.len() && BODY.starts_with(&part),
+            "{part:?}"
+        );
+    }
+
+    #[test]
+    fn options_stay_clickable_and_texts_copy_from_their_menus() {
+        let mut t = answering();
+        let mut show = |ctx: &egui::Context| {
+            t.dialog(ctx);
+        };
+        let mut h = Harness::new();
+
+        let option = h.find("Backport it", &mut show);
+        h.click(option.center(), Secondary, &mut show);
+        let item = h.find("Copy option", &mut show);
+        let outs = h.click(item.center(), Primary, &mut show);
+        assert_eq!(copied(&outs).as_deref(), Some("Backport it (recommended)"));
+
+        // The referenced lines copy without their line numbers.
+        let code = h.find("run();", &mut show);
+        h.click(code.center(), Secondary, &mut show);
+        let item = h.find("Copy the lines", &mut show);
+        let outs = h.click(item.center(), Primary, &mut show);
+        assert_eq!(copied(&outs).as_deref(), Some("fn main() {\n\trun();\n}\n"));
+
+        let button = h.find("📋", &mut show);
+        let outs = h.click(button.center(), Primary, &mut show);
+        assert_eq!(copied(&outs).as_deref(), Some(BODY));
+
+        // A click on the option's text still chooses it.
+        let option = h.find("Backport it", &mut show);
+        h.click(option.center(), Primary, &mut show);
+        let form = t.form.as_ref().expect("the dialog stays open");
+        assert_eq!(form.choice, Some(0));
     }
 }

@@ -13,8 +13,9 @@ use std::time::SystemTime;
 use eframe::egui::{self, Color32, RichText};
 
 use crate::conversation::{self, Author, ConvKind, ConvStatus, Conversation, Report};
+use crate::copy_ui;
 use crate::model::RepoEntry;
-use crate::question::{FileRef, QuestionContext};
+use crate::question::{FileRef, Question, QuestionContext};
 
 const RED: Color32 = Color32::from_rgb(220, 60, 60);
 const BLUE: Color32 = Color32::from_rgb(90, 140, 220);
@@ -94,7 +95,7 @@ fn attachments_ui(ui: &mut egui::Ui, files: &mut Vec<String>, picking: bool) -> 
             if ui.small_button("✕").on_hover_text("Remove").clicked() {
                 remove = Some(i);
             }
-            ui.label(RichText::new(format!("📎 {f}")).monospace());
+            copy_ui::label(ui, attachment(f), "Copy path", f);
         });
     }
     if let Some(i) = remove {
@@ -106,6 +107,11 @@ fn attachments_ui(ui: &mut egui::Ui, files: &mut Vec<String>, picking: bool) -> 
              them where they are.",
         )
         .clicked()
+}
+
+/// An attached file as shown in the dialogs.
+fn attachment(path: &str) -> RichText {
+    RichText::new(format!("📎 {path}")).monospace()
 }
 
 /// Add picked files, as full paths, skipping ones already attached.
@@ -315,7 +321,17 @@ impl ConversationTasks {
     ) -> Option<ConversationAction> {
         self.collect_picked();
         self.compose_dialog(ctx, monitored);
-        let action = self.view_dialog(ctx, monitored);
+        // Questions an agent asked you while working on the conversation
+        // shown, read each frame so answers show up.
+        let asked: Vec<Question> = match &self.view {
+            Some(v) => crate::question::list()
+                .into_iter()
+                .map(|(_, q)| q)
+                .filter(|q| q.task.as_deref() == Some(v.id.as_str()))
+                .collect(),
+            None => Vec::new(),
+        };
+        let action = self.view_dialog(ctx, monitored, &asked);
         // A dialog asked for the file picker this frame.
         if self.picker.is_none() {
             let want = if self.compose.as_ref().is_some_and(|c| c.pick) {
@@ -370,6 +386,7 @@ impl ConversationTasks {
         let mut close = false;
         let mut send = false;
         let response = egui::Modal::new(egui::Id::unique("ask-agent")).show(ctx, |ui| {
+            copy_ui::selectable(ui);
             ui.set_width(620.0);
             ui.heading("Ask an agent");
             ui.horizontal(|ui| {
@@ -538,6 +555,7 @@ impl ConversationTasks {
         &mut self,
         ctx: &egui::Context,
         monitored: &[RepoEntry],
+        asked: &[Question],
     ) -> Option<ConversationAction> {
         let picking = self.picker.is_some();
         let v = self.view.as_mut()?;
@@ -558,8 +576,14 @@ impl ConversationTasks {
         let mut dismiss = false;
         let response =
             egui::Modal::new(egui::Id::unique(("conversation", &v.id))).show(ctx, |ui| {
+                copy_ui::selectable(ui);
                 ui.set_width(680.0);
-                ui.heading(&c.title);
+                copy_ui::label(
+                    ui,
+                    RichText::new(&c.title).heading(),
+                    "Copy title",
+                    &c.title,
+                );
                 ui.horizontal(|ui| {
                     ui.weak(match c.kind {
                         ConvKind::Question => "Question",
@@ -598,17 +622,13 @@ impl ConversationTasks {
                             }
                         }
                         for r in &ctx.refs {
-                            ui.label(RichText::new(r.display()).monospace());
+                            let r = r.display();
+                            copy_ui::label(ui, RichText::new(&r).monospace(), "Copy", &r);
                         }
                     }
                 });
                 // Questions an agent asked you while working on this.
-                let asked: Vec<crate::question::Question> = crate::question::list()
-                    .into_iter()
-                    .map(|(_, q)| q)
-                    .filter(|q| q.task.as_deref() == Some(c.id.as_str()))
-                    .collect();
-                for q in &asked {
+                for q in asked {
                     let state = match (&q.answer, q.status) {
                         (Some(a), _) if !a.choices.is_empty() => {
                             format!("{}: {}", q.status.name(), a.choices.join(", "))
@@ -650,15 +670,21 @@ impl ConversationTasks {
                                         None => ui.weak("· not seen yet"),
                                     };
                                 }
+                                if !m.body.is_empty() {
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| copy_ui::button(ui, "Copy the message", &m.body),
+                                    );
+                                }
                             });
                             if !m.body.is_empty() || !m.attachments.is_empty() {
                                 egui::Frame::group(ui.style()).show(ui, |ui| {
                                     ui.set_width(ui.available_width());
                                     if !m.body.is_empty() {
-                                        ui.label(&m.body);
+                                        copy_ui::label(ui, &m.body, "Copy message", &m.body);
                                     }
                                     for a in &m.attachments {
-                                        ui.label(RichText::new(format!("📎 {a}")).monospace());
+                                        copy_ui::label(ui, attachment(a), "Copy path", a);
                                     }
                                 });
                             }
@@ -732,5 +758,93 @@ impl ConversationTasks {
             }
         }
         action
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::conversation::Message;
+    use crate::copy_ui::testing::{Harness, copied, part_of};
+    use egui::PointerButton::{Primary, Secondary};
+
+    const REPLY: &str = "The build is fixed now; the log is in target/build.log.";
+    const SHOT: &str = "/home/u/Pictures/Screenshots/build.png";
+
+    /// A task with the user's message (only a screenshot) and the agent's
+    /// report, shown in the conversation dialog.
+    fn viewing() -> ConversationTasks {
+        let message = |from, body: &str, attachments: Vec<String>| Message {
+            from,
+            name: String::new(),
+            body: body.into(),
+            at: "2026-12-01T10:00:00Z".into(),
+            seen_at: None,
+            report: None,
+            attachments,
+        };
+        let c = Conversation {
+            id: "t7".into(),
+            title: "Fix the build".into(),
+            kind: ConvKind::Task,
+            messages: vec![
+                message(Author::User, "", vec![SHOT.into()]),
+                message(Author::Agent, REPLY, Vec::new()),
+            ],
+            created_at: "2026-12-01T10:00:00Z".into(),
+            ..Default::default()
+        };
+        let path = PathBuf::from("/nonexistent/t7.json");
+        let mut t = ConversationTasks {
+            open: vec![(path.clone(), c)],
+            ..Default::default()
+        };
+        t.open_view(path, "t7".into());
+        t
+    }
+
+    #[test]
+    fn part_of_a_message_is_selected_and_copied() {
+        let mut t = viewing();
+        let mut show = |ctx: &egui::Context| {
+            t.view_dialog(ctx, &[], &[]);
+        };
+        let mut h = Harness::new();
+        let (from, to) = part_of(h.find("The build is fixed", &mut show));
+        h.drag(from, to, &mut show);
+        let part = h.copy(&mut show).expect("Ctrl+C copies the selection");
+        assert!(
+            !part.is_empty() && part.len() < REPLY.len() && REPLY.starts_with(&part),
+            "{part:?}"
+        );
+    }
+
+    #[test]
+    fn a_message_and_a_path_copy_from_their_menus_and_button() {
+        let mut t = viewing();
+        let mut show = |ctx: &egui::Context| {
+            t.view_dialog(ctx, &[], &[]);
+        };
+        let mut h = Harness::new();
+
+        let body = h.find("The build is fixed", &mut show);
+        h.click(body.center(), Secondary, &mut show);
+        let item = h.find("Copy message", &mut show);
+        let outs = h.click(item.center(), Primary, &mut show);
+        assert_eq!(copied(&outs).as_deref(), Some(REPLY));
+
+        let path = h.find(SHOT, &mut show);
+        h.click(path.center(), Secondary, &mut show);
+        let item = h.find("Copy path", &mut show);
+        let outs = h.click(item.center(), Primary, &mut show);
+        assert_eq!(copied(&outs).as_deref(), Some(SHOT));
+
+        // Only the agent's message has text, so one button.
+        let button = h.find("📋", &mut show);
+        let outs = h.click(button.center(), Primary, &mut show);
+        assert_eq!(copied(&outs).as_deref(), Some(REPLY));
+
+        // Copying left the dialog open.
+        assert!(t.view.is_some());
     }
 }
