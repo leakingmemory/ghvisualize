@@ -21,6 +21,7 @@ use crate::model::*;
 use crate::pairing_ui::{PairingWindow, PhoneSync};
 use crate::pr_dialog::{AuthorFilter, DialogAction, PrDialog};
 use crate::repo_browser::{BrowserAction, RepoBrowser};
+use crate::repo_status::{self, Snapshot};
 use crate::tasks::{TaskAction, TaskList};
 
 enum Msg {
@@ -90,6 +91,8 @@ pub struct App {
     phone_sync: PhoneSync,
     /// Claude Code's plan usage, in the menu bar.
     claude: ClaudeLimitsView,
+    /// The digest of the repository status last saved for the phones.
+    repo_status_digest: Option<String>,
 }
 
 const RED: Color32 = Color32::from_rgb(220, 60, 60);
@@ -121,6 +124,7 @@ impl App {
             pairing: PairingWindow::default(),
             phone_sync: PhoneSync::start(&cc.egui_ctx),
             claude: ClaudeLimitsView::default(),
+            repo_status_digest: None,
         };
         app.tasks.list_height = app.config.task_list_height;
         // This installation's identity, created on first start.
@@ -149,10 +153,43 @@ impl App {
         let git_fetch = self.config.git_fetch;
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let status = backend::fetch_status(&repo, git_fetch);
+            // The pull requests and commits for the phones, if there are any.
+            let details = crate::phone_sync::has_peers();
+            let status = backend::fetch_status(&repo, git_fetch, details);
             let _ = tx.send(Msg::Status(key, status));
             ctx.request_repaint();
         });
+    }
+
+    /// Save the repository status for the paired phones (see
+    /// `repo_status.rs`); the phone sync sends it. Syncs at once when the
+    /// content changed.
+    fn save_repo_status(&mut self) {
+        if !crate::phone_sync::has_peers() {
+            return;
+        }
+        let Some(dir) = instance_key::key_dir() else {
+            return;
+        };
+        let snapshot = Snapshot::new(
+            self.config
+                .repos
+                .iter()
+                .map(|r| (r, self.statuses.get(r.key()))),
+            crate::sealed::now(),
+        );
+        if let Err(e) = repo_status::save(&repo_status::path_in(&dir), &snapshot) {
+            self.message = Some((
+                format!("Could not save the repository status for the phones: {e:#}"),
+                true,
+            ));
+            return;
+        }
+        let digest = snapshot.digest();
+        if self.repo_status_digest.as_ref() != Some(&digest) {
+            self.repo_status_digest = Some(digest);
+            self.phone_sync.sync_now();
+        }
     }
 
     fn refresh_all(&mut self, ctx: &egui::Context) {
@@ -195,10 +232,12 @@ impl App {
     }
 
     fn handle_messages(&mut self, ctx: &egui::Context) {
+        let mut refreshed = false;
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
                 Msg::Status(key, status) => {
                     self.in_flight.remove(&key);
+                    refreshed = true;
                     let Some(idx) = self.config.repos.iter().position(|r| r.key() == key) else {
                         continue; // removed meanwhile
                     };
@@ -330,6 +369,10 @@ impl App {
                     }
                 }
             }
+        }
+        // Once a refresh has come in for every repository.
+        if refreshed && self.in_flight.is_empty() {
+            self.save_repo_status();
         }
     }
 
@@ -618,6 +661,7 @@ impl App {
         self.repo_browsers.retain(|b| b.repo.key() != key);
         self.statuses.remove(key);
         self.save();
+        self.save_repo_status();
     }
 
     fn handle_input(&mut self, ctx: &egui::Context) {

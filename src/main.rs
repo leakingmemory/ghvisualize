@@ -22,7 +22,7 @@ mod tasks;
 // working in the app's own modules.
 use ghvisualize::{
     agent, backend, claude_limits, config, conversation, diff, dropbox, instance_key, merge, model,
-    pairing, phone_sync, presence, question, review, sealed, stack,
+    pairing, phone_sync, presence, question, repo_status, review, sealed, stack,
 };
 
 /// Desktop file id of the running package: `<id>.desktop` in Flatpak,

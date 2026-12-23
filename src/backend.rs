@@ -266,6 +266,43 @@ query($owner: String!, $name: String!, $number: Int!, $cursor: String) {
   }
 }"#;
 
+/// What the paired phones get beyond the window's counts, in one light
+/// query: the [`DETAIL_PRS`] most recently updated open pull requests (no
+/// diff statistics, labels or reviewers) and the default branch's last
+/// [`DETAIL_COMMITS`] commits, each with its combined CI state.
+const DETAILS_QUERY: &str = r#"
+query($owner: String!, $name: String!) {
+  repository(owner: $owner, name: $name) {
+    defaultBranchRef {
+      name
+      target {
+        ... on Commit {
+          history(first: 5) {
+            nodes {
+              oid messageHeadline committedDate
+              author { name user { login } }
+              statusCheckRollup { state }
+            }
+          }
+        }
+      }
+    }
+    pullRequests(states: OPEN, first: 20, orderBy: {field: UPDATED_AT, direction: DESC}) {
+      totalCount
+      nodes {
+        number title url isDraft reviewDecision mergeable updatedAt headRefName
+        author { __typename login }
+        commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
+      }
+    }
+  }
+}"#;
+
+/// Open pull requests per repository in [`fetch_details`] (as in its query).
+pub const DETAIL_PRS: usize = 20;
+/// Default-branch commits per repository in [`fetch_details`].
+pub const DETAIL_COMMITS: usize = 5;
+
 /// Upper bound on how many open PRs the dialog loads.
 const MAX_PULL_REQUESTS: usize = 1000;
 /// PRs per GraphQL page. The query is heavy (labels, reviewers, CI status):
@@ -1298,6 +1335,46 @@ fn parse_pull_requests(nodes: &Value, viewer: &str) -> Vec<PullRequest> {
         .collect()
 }
 
+/// The recent pull requests and default-branch commits the phones get.
+/// Blocking; call from a worker thread.
+pub fn fetch_details(repo: &RepoEntry) -> Section<RepoDetails> {
+    let v = graphql(repo, DETAILS_QUERY, None).map_err(|e| e.to_string())?;
+    parse_details(&v["data"]["repository"])
+}
+
+fn parse_details(r: &Value) -> Section<RepoDetails> {
+    if r.is_null() {
+        return Err("repository not found or not accessible".into());
+    }
+    let s = |v: &Value| v.as_str().unwrap_or_default().to_string();
+    let branch = &r["defaultBranchRef"];
+    let commits = branch["target"]["history"]["nodes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .take(DETAIL_COMMITS)
+        .map(|c| RecentCommit {
+            oid: s(&c["oid"]),
+            headline: s(&c["messageHeadline"]),
+            author: c["author"]["user"]["login"]
+                .as_str()
+                .or(c["author"]["name"].as_str())
+                .unwrap_or_default()
+                .to_string(),
+            committed_at: s(&c["committedDate"]),
+            checks: c["statusCheckRollup"]["state"].as_str().map(String::from),
+        })
+        .collect();
+    let mut prs = parse_pull_requests(&r["pullRequests"]["nodes"], "");
+    prs.truncate(DETAIL_PRS);
+    Ok(RepoDetails {
+        default_branch: s(&branch["name"]),
+        open_prs: r["pullRequests"]["totalCount"].as_u64().unwrap_or(0) as u32,
+        prs,
+        commits,
+    })
+}
+
 fn fetch_dependabot(repo: &RepoEntry) -> Section<SeverityCounts> {
     let mut counts = SeverityCounts::default();
     let mut cursor: Option<String> = None;
@@ -1383,10 +1460,15 @@ fn fetch_secret_scanning(repo: &RepoEntry) -> Section<u32> {
 fn fetch_local(path: &str) -> Section<LocalSummary> {
     let out = run(git().args(["-C", path, "status", "--porcelain=v2", "--branch"]))
         .map_err(|e| e.to_string())?;
-    let mut s = LocalSummary::default();
+    let mut s = LocalSummary {
+        last_fetch: last_fetch(path),
+        ..LocalSummary::default()
+    };
     for line in out.lines() {
         if let Some(b) = line.strip_prefix("# branch.head ") {
             s.branch = b.to_string();
+        } else if let Some(u) = line.strip_prefix("# branch.upstream ") {
+            s.upstream = Some(u.to_string());
         } else if let Some(ab) = line.strip_prefix("# branch.ab ") {
             for tok in ab.split_whitespace() {
                 if let Some(n) = tok.strip_prefix('+') {
@@ -1400,6 +1482,19 @@ fn fetch_local(path: &str) -> Section<LocalSummary> {
         }
     }
     Ok(s)
+}
+
+/// When the clone last fetched: the time of its `FETCH_HEAD` (Unix seconds),
+/// None if it never fetched or the file cannot be read.
+fn last_fetch(path: &str) -> Option<u64> {
+    let rel = run(git().args(["-C", path, "rev-parse", "--git-path", "FETCH_HEAD"])).ok()?;
+    // Relative to the clone unless absolute (in a linked worktree).
+    let file = Path::new(path).join(rel.trim());
+    let modified = std::fs::metadata(file).ok()?.modified().ok()?;
+    modified
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_secs())
 }
 
 /// The files of a clone's working tree (tracked, plus untracked ones git does
@@ -1437,8 +1532,9 @@ pub fn git_fetch(path: &str, host: &str) -> Result<()> {
     .map(|_| ())
 }
 
-/// Collect everything for one repository. Blocking; call from a worker thread.
-pub fn fetch_status(stored: &RepoEntry, fetch_local_clone: bool) -> RepoStatus {
+/// Collect everything for one repository, with the [`RepoDetails`] for the
+/// phones when `details` is set. Blocking; call from a worker thread.
+pub fn fetch_status(stored: &RepoEntry, fetch_local_clone: bool, details: bool) -> RepoStatus {
     // Pick up remote changes (renames, moved origin) in the clone.
     let resolved = resolve_clone(Path::new(&stored.path));
     let repo = resolved.as_ref().unwrap_or(stored);
@@ -1450,6 +1546,7 @@ pub fn fetch_status(stored: &RepoEntry, fetch_local_clone: bool) -> RepoStatus {
         let dep = s.spawn(|| fetch_dependabot(repo));
         let cs = s.spawn(|| fetch_code_scanning(repo));
         let ss = s.spawn(|| fetch_secret_scanning(repo));
+        let det = details.then(|| s.spawn(|| fetch_details(repo)));
         let local = match local_err {
             Some(e) => Err(e),
             None => {
@@ -1475,6 +1572,7 @@ pub fn fetch_status(stored: &RepoEntry, fetch_local_clone: bool) -> RepoStatus {
             secret_scanning: ss.join().unwrap_or_else(|_| Err("panic".into())),
             local,
             resolved: resolved_entry,
+            details: det.map(|d| d.join().unwrap_or_else(|_| Err("panic".into()))),
             fetched_at: std::time::SystemTime::now(),
         }
     })
@@ -1516,6 +1614,51 @@ mod tests {
         assert_eq!(prs[1].author, "ghost");
         assert!(prs[1].is_draft);
         assert_eq!(prs[1].checks, None);
+    }
+
+    #[test]
+    fn parses_details() {
+        let r: Value = serde_json::from_str(
+            r#"{"defaultBranchRef": {"name": "main", "target": {"history": {"nodes": [
+                  {"oid": "abc123", "messageHeadline": "Fix CI", "committedDate": "2026-12-20T10:00:00Z",
+                   "author": {"name": "Alice A", "user": {"login": "alice"}},
+                   "statusCheckRollup": {"state": "FAILURE"}},
+                  {"oid": "def456", "messageHeadline": "Start", "committedDate": "2026-12-19T10:00:00Z",
+                   "author": {"name": "Bob B", "user": null}, "statusCheckRollup": null}]}}},
+                "pullRequests": {"totalCount": 31, "nodes": [
+                  {"number": 7, "title": "Fix it", "url": "u", "isDraft": false,
+                   "reviewDecision": "CHANGES_REQUESTED", "mergeable": "CONFLICTING",
+                   "updatedAt": "2026-12-21T10:00:00Z", "headRefName": "fix",
+                   "author": {"__typename": "User", "login": "carol"},
+                   "commits": {"nodes": [{"commit": {"statusCheckRollup": {"state": "SUCCESS"}}}]}}]}}"#,
+        )
+        .unwrap();
+        let d = parse_details(&r).unwrap();
+        assert_eq!((d.default_branch.as_str(), d.open_prs), ("main", 31));
+        assert_eq!(d.commits.len(), 2);
+        assert_eq!(d.commits[0].author, "alice");
+        assert_eq!(d.commits[0].checks.as_deref(), Some("FAILURE"));
+        // Without a GitHub account, the git name.
+        assert_eq!(
+            (d.commits[1].author.as_str(), d.commits[1].checks.as_deref()),
+            ("Bob B", None)
+        );
+        let pr = &d.prs[0];
+        assert_eq!(
+            (pr.number, pr.author.as_str(), pr.head_ref.as_str()),
+            (7, "carol", "fix")
+        );
+        assert_eq!(pr.mergeable, "CONFLICTING");
+        assert_eq!(pr.review_decision.as_deref(), Some("CHANGES_REQUESTED"));
+        assert_eq!(pr.checks.as_deref(), Some("SUCCESS"));
+        // An empty repository has no default branch.
+        let empty: Value = serde_json::from_str(
+            r#"{"defaultBranchRef": null, "pullRequests": {"totalCount": 0, "nodes": []}}"#,
+        )
+        .unwrap();
+        let d = parse_details(&empty).unwrap();
+        assert!(d.default_branch.is_empty() && d.commits.is_empty() && d.prs.is_empty());
+        assert!(parse_details(&Value::Null).is_err());
     }
 
     #[test]
@@ -1949,12 +2092,40 @@ mod live {
         assert!(files.windows(2).all(|w| w[0] < w[1]));
     }
 
+    /// REPO_DIR=<clone>: what the phones get of it.
+    #[test]
+    #[ignore]
+    fn live_details() {
+        let dir = std::env::var("REPO_DIR").unwrap();
+        let r = super::resolve_clone(std::path::Path::new(&dir)).unwrap();
+        let d = super::fetch_details(&r).unwrap();
+        println!("{} open PRs on {}", d.open_prs, d.default_branch);
+        for p in &d.prs {
+            let (review, checks) = (&p.review_decision, &p.checks);
+            println!(
+                "#{} {:?} {review:?} {checks:?} {}",
+                p.number, p.title, p.mergeable
+            );
+        }
+        for c in &d.commits {
+            println!(
+                "{} {:?} {} {:?}",
+                &c.oid[..7],
+                c.headline,
+                c.author,
+                c.checks
+            );
+        }
+        println!("{:#?}", super::fetch_local(&dir));
+        assert!(!d.default_branch.is_empty() && !d.commits.is_empty());
+    }
+
     #[test]
     #[ignore]
     fn live_fetch() {
         let dir = std::env::var("REPO_DIR").unwrap();
         let r = super::resolve_clone(std::path::Path::new(&dir)).unwrap();
-        println!("{:#?}", super::fetch_status(&r, false));
+        println!("{:#?}", super::fetch_status(&r, false, true));
         let prs = super::fetch_pull_requests(&r).unwrap();
         println!("{} open PRs", prs.len());
         for p in prs.iter().take(3) {

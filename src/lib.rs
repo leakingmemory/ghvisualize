@@ -19,6 +19,7 @@ pub mod pairing;
 pub mod phone_sync;
 pub mod presence;
 pub mod question;
+pub mod repo_status;
 pub mod review;
 pub mod sealed;
 pub mod stack;

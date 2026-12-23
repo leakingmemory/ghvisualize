@@ -22,12 +22,17 @@
 //!    since it was last sent. Once an item is no longer open (answered,
 //!    declined, withdrawn, dismissed), its final state is sent once, if the
 //!    phone had it.
+//! 4. It sends the repository status the app last saved
+//!    (`repo_status.rs`) when its content changed, and at most every
+//!    [`REPOS_HEARTBEAT`] when only its time did, so the phone can tell how
+//!    current it is. It is read-only: the phone sends nothing about it.
 //!
 //! The plaintext of each sealed message is UTF-8 JSON with a `type`, as the
 //! phone app defines it (`protocol/Envelope.kt`). Desktop to phone:
 //! ```text
 //! {"v":1,"type":"question","question":{…the question's JSON…}}
 //! {"v":1,"type":"conversation","conversation":{…the conversation's JSON…}}
+//! {"v":1,"type":"repos","repos":{"at":…,"repos":[…]}}   (repo_status::Snapshot)
 //! {"v":1,"type":"text","body":"…"}
 //! ```
 //! Phone to desktop:
@@ -58,6 +63,7 @@ use crate::dropbox::{BlobStore, Mailbox, S3Config, S3Store, short_id};
 use crate::instance_key::InstanceKey;
 use crate::pairing::{self, Peer};
 use crate::question::{self, Question, Status};
+use crate::repo_status::{self, Snapshot};
 use crate::sealed::{self, ReceivingKeys};
 
 /// How often the app syncs while it runs (the phone app polls about as
@@ -68,6 +74,11 @@ pub const SYNC_EVERY: Duration = Duration::from_secs(20);
 const REPUBLISH_AFTER: u64 = 24 * 3600;
 /// A sync lock older than this was left by a process that died.
 const STALE_LOCK: Duration = Duration::from_secs(600);
+/// The repository status goes out again after this long (seconds) when only
+/// its time changed, so the phone can tell the desktop still watches.
+pub const REPOS_HEARTBEAT: u64 = 3600;
+/// The key of the repository status in `sync-<id>.json` and reports.
+const REPOS: &str = "repos";
 
 /// A message for the phone.
 #[derive(Serialize)]
@@ -80,6 +91,8 @@ struct Outgoing<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     conversation: Option<&'a Conversation>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    repos: Option<&'a Snapshot>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     body: Option<&'a str>,
 }
 
@@ -90,6 +103,7 @@ impl<'a> Outgoing<'a> {
             kind,
             question: None,
             conversation: None,
+            repos: None,
             body: None,
         }
     }
@@ -113,6 +127,15 @@ pub fn conversation_message(c: &Conversation) -> Vec<u8> {
     Outgoing {
         conversation: Some(c),
         ..Outgoing::new("conversation")
+    }
+    .encode()
+}
+
+/// The plaintext of the repository status for the phone.
+pub fn repos_message(snapshot: &Snapshot) -> Vec<u8> {
+    Outgoing {
+        repos: Some(snapshot),
+        ..Outgoing::new(REPOS)
     }
     .encode()
 }
@@ -404,7 +427,7 @@ impl SyncState {
     }
 }
 
-/// A question or conversation as the phone gets it.
+/// A question, conversation or the repository status as the phone gets it.
 struct Item {
     key: String,
     message: Vec<u8>,
@@ -412,6 +435,22 @@ struct Item {
     /// Waiting for the user or an agent: always sent; closed ones only to
     /// update a phone that has them.
     open: bool,
+    /// For the repository status: when it was made. The digest leaves the
+    /// time out; a newer one goes out again after [`REPOS_HEARTBEAT`].
+    made_at: Option<u64>,
+}
+
+impl Item {
+    /// Whether the phone should get this item, given what it got last.
+    fn due(&self, last: Option<&Sent>, now: u64) -> bool {
+        match last {
+            None => self.open,
+            Some(s) if s.digest != self.digest => true,
+            Some(s) => self
+                .made_at
+                .is_some_and(|made| made > s.at && now.saturating_sub(s.at) >= REPOS_HEARTBEAT),
+        }
+    }
 }
 
 fn items(local: &Local) -> Vec<Item> {
@@ -433,15 +472,36 @@ fn items(local: &Local) -> Vec<Item> {
                 c.status == ConvStatus::Open,
             )
         });
-    questions
+    let mut items: Vec<Item> = questions
         .chain(conversations)
         .map(|(key, message, open)| Item {
             key,
             digest: hex(&Sha256::digest(&message)),
             message,
             open,
+            made_at: None,
         })
-        .collect()
+        .collect();
+    // A broken file is skipped: the app writes it again with its next
+    // refresh.
+    if let Ok(Some(snapshot)) = repo_status::load(&repo_status::path_in(&local.state)) {
+        items.push(Item {
+            key: REPOS.into(),
+            message: repos_message(&snapshot),
+            digest: snapshot.digest(),
+            open: true,
+            made_at: Some(snapshot.at),
+        });
+    }
+    items
+}
+
+/// Whether any phone is paired (the app fetches the repository details for
+/// the phones only then).
+pub fn has_peers() -> bool {
+    pairing::peers_path()
+        .and_then(|p| pairing::load_peers(&p).ok())
+        .is_some_and(|peers| !peers.is_empty())
 }
 
 /// What one pass did for one phone.
@@ -459,7 +519,8 @@ pub struct PeerReport {
     /// Objects in the phone's messages folder that did not verify or were
     /// replays; deleted.
     pub rejected: Vec<String>,
-    /// What was sent: "question:q3", "conversation:t2", or "note".
+    /// What was sent: "question:q3", "conversation:t2", "repos" (the
+    /// repository status) or "note".
     pub sent: Vec<String>,
     /// Items changed again within the second they were last sent; they go
     /// out with the next pass.
@@ -603,10 +664,7 @@ fn sync_peer_in<S: BlobStore>(
     let pruned = state.sent.len() != before;
     let due: Vec<&Item> = items
         .iter()
-        .filter(|i| match state.sent.get(&i.key) {
-            Some(s) => s.digest != i.digest,
-            None => i.open,
-        })
+        .filter(|i| i.due(state.sent.get(&i.key), now))
         .collect();
     if !due.is_empty() || !notes.is_empty() {
         let (cert, phone_key) = mailbox.peer_key(now).context(
@@ -722,6 +780,9 @@ mod tests {
     use super::*;
     use crate::dropbox::DirStore;
     use crate::question::{Choice, TextAnswer};
+    use crate::repo_status::{
+        Checks, CloneSnap, CommitSnap, Mergeable, PrSnap, RepoSnap, ReviewState,
+    };
 
     const T: u64 = 1_800_000_000;
 
@@ -856,6 +917,10 @@ mod tests {
             question::save(&self.local.questions.join(format!("{id}.json")), &mut q).unwrap();
         }
 
+        fn save_repos(&self, snapshot: &Snapshot) {
+            repo_status::save(&repo_status::path_in(&self.local.state), snapshot).unwrap();
+        }
+
         fn add_conversation(&self, id: &str, status: ConvStatus) {
             let mut c = Conversation {
                 id: id.into(),
@@ -900,6 +965,162 @@ mod tests {
             .position(|k| k == key)
             .unwrap_or_else(|| panic!("no {key} in {keys:?}"));
         &messages[i]
+    }
+
+    /// A repository status with every field, as in the phone app's
+    /// `ReposTest` (which parses [`REPOS_VECTOR`]).
+    fn sample_snapshot() -> Snapshot {
+        Snapshot {
+            at: 1_800_000_000,
+            repos: vec![
+                RepoSnap {
+                    name: "o/app".into(),
+                    url: "https://github.com/o/app".into(),
+                    path: "/home/u/src/app".into(),
+                    fetched_at: 1_799_999_990,
+                    error: None,
+                    default_branch: "master".into(),
+                    open_prs: 2,
+                    prs: vec![
+                        PrSnap {
+                            number: 7,
+                            title: "Fix the \"flaky\" test ✓".into(),
+                            author: "alice".into(),
+                            draft: false,
+                            review: Some(ReviewState::ChangesRequested),
+                            checks: Some(Checks::Failure),
+                            mergeable: Mergeable::Mergeable,
+                            branch: "fix-flaky".into(),
+                            updated_at: 1_799_990_000,
+                        },
+                        PrSnap {
+                            number: 8,
+                            title: "Bump serde".into(),
+                            author: "dependabot[bot]".into(),
+                            draft: true,
+                            review: None,
+                            checks: None,
+                            mergeable: Mergeable::Conflicting,
+                            branch: "deps".into(),
+                            updated_at: 1_799_980_000,
+                        },
+                    ],
+                    commits: vec![CommitSnap {
+                        oid: "f728ddc01234".into(),
+                        title: "Select and copy text".into(),
+                        author: "sigsegv".into(),
+                        at: 1_799_970_000,
+                        checks: Some(Checks::Success),
+                    }],
+                    local: Some(CloneSnap {
+                        branch: "master".into(),
+                        upstream: Some("origin/master".into()),
+                        ahead: 1,
+                        behind: 2,
+                        dirty: 3,
+                        last_fetch: Some(1_799_900_000),
+                        error: None,
+                    }),
+                },
+                RepoSnap {
+                    name: "ghe.example.com:o/lib".into(),
+                    url: "https://ghe.example.com/o/lib".into(),
+                    path: "/home/u/src/lib".into(),
+                    fetched_at: 1_799_999_990,
+                    error: Some("HTTP 502".into()),
+                    open_prs: 4,
+                    local: Some(CloneSnap {
+                        error: Some("not a git repository".into()),
+                        ..CloneSnap::default()
+                    }),
+                    ..RepoSnap::default()
+                },
+            ],
+        }
+    }
+
+    /// [`sample_snapshot`] as the phone gets it, byte for byte. The phone
+    /// app's `ReposTest` has the same string.
+    const REPOS_VECTOR: &str = concat!(
+        r#"{"v":1,"type":"repos","repos":{"at":1800000000,"repos":["#,
+        r#"{"name":"o/app","url":"https://github.com/o/app","path":"/home/u/src/app","#,
+        r#""fetched_at":1799999990,"default_branch":"master","open_prs":2,"prs":["#,
+        r#"{"number":7,"title":"Fix the \"flaky\" test ✓","author":"alice","#,
+        r#""review":"changes-requested","checks":"failure","mergeable":"mergeable","#,
+        r#""branch":"fix-flaky","updated_at":1799990000},"#,
+        r#"{"number":8,"title":"Bump serde","author":"dependabot[bot]","draft":true,"#,
+        r#""mergeable":"conflicting","branch":"deps","updated_at":1799980000}],"#,
+        r#""commits":[{"oid":"f728ddc01234","title":"Select and copy text","#,
+        r#""author":"sigsegv","at":1799970000,"checks":"success"}],"#,
+        r#""local":{"branch":"master","upstream":"origin/master","ahead":1,"behind":2,"#,
+        r#""dirty":3,"last_fetch":1799900000}},"#,
+        r#"{"name":"ghe.example.com:o/lib","url":"https://ghe.example.com/o/lib","#,
+        r#""path":"/home/u/src/lib","fetched_at":1799999990,"error":"HTTP 502","#,
+        r#""open_prs":4,"prs":[],"commits":[],"#,
+        r#""local":{"branch":"","ahead":0,"behind":0,"dirty":0,"error":"not a git repository"}}]}}"#,
+    );
+
+    #[test]
+    fn the_repository_status_is_an_envelope() {
+        let message = repos_message(&sample_snapshot());
+        assert_eq!(String::from_utf8(message.clone()).unwrap(), REPOS_VECTOR);
+        // And it reads back the same.
+        let v: serde_json::Value = serde_json::from_slice(&message).unwrap();
+        let back: Snapshot = serde_json::from_value(v["repos"].clone()).unwrap();
+        assert_eq!(back, sample_snapshot());
+    }
+
+    #[test]
+    fn the_repository_status_goes_out_when_it_changes() {
+        let w = World::new("repos");
+        w.phone_mailbox().publish_cert().unwrap();
+        // No status saved yet (no refresh since a phone was paired).
+        assert!(w.sync(T).sent.is_empty());
+
+        let mut s = sample_snapshot();
+        s.at = T;
+        w.save_repos(&s);
+        assert_eq!(w.sync(T + 1).sent, vec!["repos"]);
+        let got = w.phone_receives(T + 2);
+        assert_eq!(keys_of(&got), vec!["repos"]);
+        assert_eq!(
+            got[0]["repos"]["repos"][0]["prs"][1]["mergeable"],
+            "conflicting"
+        );
+
+        // The next refresh found the same: not sent again.
+        s.at = T + 900;
+        s.repos[0].fetched_at = T + 899;
+        w.save_repos(&s);
+        assert!(w.sync(T + 901).sent.is_empty());
+
+        // A pull request's CI finished: sent.
+        s.at = T + 1800;
+        s.repos[0].prs[0].checks = Some(Checks::Success);
+        w.save_repos(&s);
+        assert_eq!(w.sync(T + 1801).sent, vec!["repos"]);
+        let got = w.phone_receives(T + 1802);
+        assert_eq!(got[0]["repos"]["repos"][0]["prs"][0]["checks"], "success");
+        assert_eq!(got[0]["repos"]["at"], T + 1800);
+
+        // Unchanged for an hour: the newest goes out once, so the phone
+        // shows how current it is.
+        s.at = T + 1801 + REPOS_HEARTBEAT;
+        w.save_repos(&s);
+        assert!(w.sync(T + 1800 + REPOS_HEARTBEAT).sent.is_empty());
+        assert_eq!(w.sync(T + 1801 + REPOS_HEARTBEAT).sent, vec!["repos"]);
+        assert!(w.sync(T + 1801 + 3 * REPOS_HEARTBEAT).sent.is_empty());
+        let got = w.phone_receives(T + 1802 + REPOS_HEARTBEAT);
+        assert_eq!(got[0]["repos"]["at"], T + 1801 + REPOS_HEARTBEAT);
+
+        // A broken file is skipped, not an error.
+        fs::write(repo_status::path_in(&w.local.state), "{").unwrap();
+        let r = w.sync(T + 9000);
+        assert_eq!((r.error, r.sent.len()), (None, 0));
+        // Gone, then back: sent again.
+        s.at = T + 9001;
+        w.save_repos(&s);
+        assert_eq!(w.sync(T + 9002).sent, vec!["repos"]);
     }
 
     #[test]
@@ -1255,8 +1476,9 @@ mod tests {
     /// Steps: `desktop-offer` (the pairing code in `<work>/offer.uri`, as the
     /// phone's InteropStepTest reads it), `desktop-accept` (trust the phone
     /// that answered), `desktop-ask` (a pending question q1 and an open task
-    /// t1), `desktop-sync` (one pass; fails on errors or rejected objects),
-    /// `desktop-show` (the questions and conversations).
+    /// t1), `desktop-repos` (saves [`sample_snapshot`] as the repository
+    /// status, made now), `desktop-sync` (one pass; fails on errors or
+    /// rejected objects), `desktop-show` (the questions and conversations).
     #[test]
     #[ignore]
     fn interop_step() {
@@ -1327,6 +1549,17 @@ mod tests {
                 c.add(Author::Agent, "claude", "Working on it.");
                 conversation::save(&local.conversations.join("t1.json"), &mut c).unwrap();
                 println!("asked q1, opened t1");
+            }
+            "desktop-repos" => {
+                let snapshot = Snapshot {
+                    at: sealed::now(),
+                    ..sample_snapshot()
+                };
+                repo_status::save(&repo_status::path_in(&local.state), &snapshot).unwrap();
+                println!(
+                    "saved the repository status of {} repos",
+                    snapshot.repos.len()
+                );
             }
             "desktop-sync" => {
                 let now = sealed::now();

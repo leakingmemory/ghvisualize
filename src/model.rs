@@ -115,6 +115,36 @@ pub struct LocalSummary {
     pub dirty_files: u32,
     pub ahead: u32,
     pub behind: u32,
+    /// The branch's upstream, e.g. `origin/master`; None without one.
+    pub upstream: Option<String>,
+    /// When the clone last fetched (the time of `FETCH_HEAD`, Unix
+    /// seconds); None if it never did or the time cannot be read.
+    pub last_fetch: Option<u64>,
+}
+
+/// A commit on a repository's default branch.
+#[derive(Debug, Clone, Default)]
+pub struct RecentCommit {
+    pub oid: String,
+    /// The first line of the message.
+    pub headline: String,
+    /// The author's GitHub login, or their git name without one.
+    pub author: String,
+    /// RFC 3339, as the API returns it.
+    pub committed_at: String,
+    /// Combined CI state, as for pull requests; None without checks.
+    pub checks: Option<String>,
+}
+
+/// What the phones get beyond the window's counts: the most recently
+/// updated open pull requests and the default branch's latest commits.
+#[derive(Debug, Clone, Default)]
+pub struct RepoDetails {
+    pub default_branch: String,
+    /// All open pull requests, of which `prs` are the most recently updated.
+    pub open_prs: u32,
+    pub prs: Vec<PullRequest>,
+    pub commits: Vec<RecentCommit>,
 }
 
 #[derive(Debug, Clone)]
@@ -127,6 +157,8 @@ pub struct RepoStatus {
     pub local: Section<LocalSummary>,
     /// The entry as re-resolved from the clone's remote, if that succeeded.
     pub resolved: Option<RepoEntry>,
+    /// Fetched only while phones are paired (see `repo_status.rs`).
+    pub details: Option<Section<RepoDetails>>,
     pub fetched_at: std::time::SystemTime,
 }
 

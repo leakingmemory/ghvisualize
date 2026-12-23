@@ -331,15 +331,43 @@ every 20 seconds; `ghvisualize-agent phone-sync` does one sync on demand
   dismissing one, and notes, which become a new question for the agents.
   What cannot be applied (the question was answered meanwhile, say) goes
   back to the phone as a note saying why;
+- sends the **repository status** when it changed (read-only on the phone):
+  for each monitored repository, the 20 most recently updated open pull
+  requests (title, author, review state, CI, conflicts) and how many are
+  open in all, the default branch's last 5 commits with their CI, and the
+  local clone (branch, ahead/behind upstream, uncommitted files, last
+  fetch). When nothing but the time changed, it goes out again at most
+  hourly, so the phone can show how current it is;
 - publishes this desktop's receiving key again when it rotates (weekly), and
   daily anyway, so the phone always has a current key to encrypt to.
+
+The repository status comes from the window's refresh (every
+`refresh_minutes`; F5 refreshes now). While a phone is paired, each refresh
+also runs one light GraphQL query per repository for the pull requests and
+commits, and reads the clone with `git` (no fetch, unless **Run git fetch on
+refresh** is on). After a refresh the app saves the status in
+`instance/repo-status.json`; `ghvisualize-agent phone-sync` sends that file
+as it is and never asks GitHub itself. The status is bounded: at most 50
+repositories, titles cut to 120 characters, and fewer pull requests per
+repository when it would exceed 192 KiB.
 
 **Settings → Phone pairing…** shows each phone's last sync and, under "Sync
 activity", what the recent syncs did; when a sync fails, the menu bar says
 "phone sync failed". What was sent to a phone is remembered in
 `instance/sync-<id>.json`, the ids of its messages already taken (against
-replays) in `instance/seen-<id>.json`. The messages' format is described in
-`src/phone_sync.rs`.
+replays) in `instance/seen-<id>.json`.
+
+The messages are UTF-8 JSON (`src/phone_sync.rs`, `src/repo_status.rs`):
+
+| Direction | Message |
+|---|---|
+| desktop → phone | `{"v":1,"type":"question","question":{…}}`: a question as `questions/<id>.json` has it |
+| desktop → phone | `{"v":1,"type":"conversation","conversation":{…}}`: a conversation as `conversations/<id>.json` has it |
+| desktop → phone | `{"v":1,"type":"repos","repos":{"at":…,"repos":[…]}}`: the repository status |
+| either way | `{"v":1,"type":"text","body":"…"}`: a note |
+| phone → desktop | `{"v":1,"type":"answer","question_id":"q3","status":"answered","choices":[…],"text":"…"}` (or `"declined"`) |
+| phone → desktop | `{"v":1,"type":"reply","body":"…","conversation_id":"t3"}` |
+| phone → desktop | `{"v":1,"type":"dismiss","conversation_id":"t3"}` |
 
 ## Installing
 

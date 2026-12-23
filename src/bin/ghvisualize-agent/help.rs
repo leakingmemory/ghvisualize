@@ -71,7 +71,8 @@ This installation:
   instance-key  Print this ghvisualize's public instance key and
             fingerprint (created on first use), for other apps to pin.
   phone-sync  Sync with the paired phones now: send them the open
-            questions and conversations, apply their answers and replies.
+            questions and conversations and the repository status, apply
+            their answers and replies.
             The ghvisualize app does this every 20 seconds while it runs.
   statusline  Claude Code's status line command: prints a short status
             line and keeps the plan's usage limits (5-hour, weekly) for the
@@ -288,6 +289,11 @@ the phone and signed by this installation. One sync, for each paired phone:
   3. Sends every pending question and open conversation that changed since
      it was last sent, and the final state of those the phone has that are
      no longer open (answered, declined, withdrawn, dismissed).
+  4. Sends the repository status (open pull requests with CI, reviews and
+     conflicts, the default branch's recent commits, the local clones) when
+     it changed, and at most hourly when only its time did. It is the one
+     the app saved after its last refresh (instance/repo-status.json): this
+     command does not ask GitHub itself.
 
 The ghvisualize app does the same every 20 seconds while it runs, so this
 command is for when the app is not running, or to sync at once. Two syncs
@@ -301,16 +307,18 @@ Options:
   --json    Print a list with, for each phone: name, fingerprint,
             published_key (true/false), applied, refused, rejected (objects
             that did not verify; deleted), sent (\"question:q3\",
-            \"conversation:t2\" or \"note\"), deferred (changed again within the
-            same second; sent next time) and error (absent when it worked).
+            \"conversation:t2\", \"repos\" or \"note\"), deferred (changed again
+            within the same second; sent next time) and error (absent when it
+            worked).
 
 Exit status: 0 when every phone synced, 1 when one failed.
 
 Files, in ghvisualize's data directory (GHVISUALIZE_INSTANCE_DIR overrides
 it): instance/peers.json (the paired phones), instance/s3.json (the
 bucket; never print it, it holds the secret key), instance/sync-<id>.json
-(what was sent to each phone) and instance/seen-<id>.json (the ids of its
-messages already taken, against replays).
+(what was sent to each phone), instance/seen-<id>.json (the ids of its
+messages already taken, against replays) and instance/repo-status.json
+(the repository status the app saved).
 
 Example:
   ghvisualize-agent phone-sync
