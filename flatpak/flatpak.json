@@ -17,6 +17,7 @@
     "--socket=fallback-x11",
     "--device=dri",
     "--filesystem=host",
+    "--filesystem=xdg-run/ghvisualize:create",
     "--talk-name=org.freedesktop.Flatpak"
   ],
   "modules": [

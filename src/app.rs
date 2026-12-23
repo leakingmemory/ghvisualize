@@ -16,6 +16,7 @@ use crate::config::{Config, config_path};
 use crate::conversation::ConvKind;
 use crate::diff_window::{DiffAction, DiffWindow, diff_key};
 use crate::instance_key;
+use crate::limits_ui::ClaudeLimitsView;
 use crate::model::*;
 use crate::pairing_ui::{PairingWindow, PhoneSync};
 use crate::pr_dialog::{AuthorFilter, DialogAction, PrDialog};
@@ -87,6 +88,8 @@ pub struct App {
     pairing: PairingWindow,
     /// Keeps the paired phones up to date, in the background.
     phone_sync: PhoneSync,
+    /// Claude Code's plan usage, in the menu bar.
+    claude: ClaudeLimitsView,
 }
 
 const RED: Color32 = Color32::from_rgb(220, 60, 60);
@@ -117,6 +120,7 @@ impl App {
             agents: AgentsView::default(),
             pairing: PairingWindow::default(),
             phone_sync: PhoneSync::start(&cc.egui_ctx),
+            claude: ClaudeLimitsView::default(),
         };
         app.tasks.list_height = app.config.task_list_height;
         // This installation's identity, created on first start.
@@ -707,6 +711,31 @@ impl App {
                     self.pairing.open = true;
                     ui.close();
                 }
+                ui.separator();
+                if ui
+                    .checkbox(
+                        &mut self.config.show_claude_limits,
+                        "Show Claude Code plan usage",
+                    )
+                    .on_hover_text(
+                        "5-hour and weekly limits in the menu bar, from Claude Code's \
+                         status line (ghvisualize-agent statusline)",
+                    )
+                    .changed()
+                {
+                    self.save();
+                }
+                if ui
+                    .button("Claude Code usage…")
+                    .on_hover_text("The usage in detail, and how to connect Claude Code")
+                    .clicked()
+                {
+                    self.claude.open = true;
+                    ui.close();
+                }
+                if self.config.show_claude_limits && !self.claude.has_data() {
+                    ui.weak("Not connected yet: see Claude Code usage…");
+                }
                 if let Some(p) = config_path() {
                     ui.separator();
                     ui.weak(format!("Config: {}", p.display()));
@@ -722,6 +751,9 @@ impl App {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 self.agents.indicator(ui);
                 ui.separator();
+                if self.config.show_claude_limits && self.claude.indicator(ui) {
+                    ui.separator();
+                }
                 if let Some(why) = self.phone_sync.failure() {
                     let text = RichText::new("phone sync failed").color(RED);
                     if ui
@@ -1135,6 +1167,9 @@ impl eframe::App for App {
         egui::Panel::top("menu").show(ui, |ui| self.menu_bar(ui));
         self.tasks.scan_if_due(&self.config.repos, ctx);
         self.agents.scan_if_due();
+        if self.config.show_claude_limits || self.claude.open {
+            self.claude.scan_if_due(ctx);
+        }
         self.agents.window(ctx, &self.tasks.conversations.open);
         for task in self.tasks.due_checks() {
             let tx = self.tx.clone();
@@ -1191,6 +1226,7 @@ impl eframe::App for App {
         });
 
         self.about.show(ctx);
+        self.claude.window(ctx);
         self.pairing.show(ctx, &mut self.phone_sync);
         self.show_pr_dialogs(ctx);
 

@@ -7,6 +7,7 @@
 
 pub mod agent;
 pub mod backend;
+pub mod claude_limits;
 pub mod config;
 pub mod conversation;
 pub mod diff;

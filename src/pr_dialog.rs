@@ -684,7 +684,7 @@ fn ago(t: SystemTime) -> String {
     age(t.elapsed().unwrap_or_default().as_secs())
 }
 
-fn age(s: u64) -> String {
+pub(crate) fn age(s: u64) -> String {
     match s {
         0..=59 => "just now".into(),
         60..=3599 => format!("{}m ago", s / 60),

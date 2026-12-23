@@ -502,6 +502,17 @@ const STALE_LOCK: std::time::Duration = std::time::Duration::from_secs(30);
 /// the others retry for up to 10 seconds. A lock older than 30 seconds is
 /// taken to be left over from a crash and broken.
 pub fn with_lock<T>(path: &Path, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    with_lock_for(path, std::time::Duration::from_secs(10), STALE_LOCK, f)
+}
+
+/// [`with_lock`], waiting at most `wait` for the lock and breaking one
+/// older than `stale`.
+pub fn with_lock_for<T>(
+    path: &Path,
+    wait: std::time::Duration,
+    stale: std::time::Duration,
+    f: impl FnOnce() -> Result<T>,
+) -> Result<T> {
     let lock = path.with_extension("lock");
     let started = std::time::Instant::now();
     loop {
@@ -512,16 +523,16 @@ pub fn with_lock<T>(path: &Path, f: impl FnOnce() -> Result<T>) -> Result<T> {
         {
             Ok(_) => break,
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                let stale = std::fs::metadata(&lock)
+                let is_stale = std::fs::metadata(&lock)
                     .and_then(|m| m.modified())
                     .ok()
                     .and_then(|t| t.elapsed().ok())
-                    .is_some_and(|age| age > STALE_LOCK);
-                if stale {
+                    .is_some_and(|age| age > stale);
+                if is_stale {
                     let _ = std::fs::remove_file(&lock);
                     continue;
                 }
-                if started.elapsed() > std::time::Duration::from_secs(10) {
+                if started.elapsed() > wait {
                     bail!("{} is locked by another process", path.display());
                 }
                 std::thread::sleep(std::time::Duration::from_millis(20));

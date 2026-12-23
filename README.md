@@ -231,6 +231,59 @@ host works with it; inside Flatpak the tool runs as `flatpak run
 --command=ghvisualize-agent org.radiotube.ghvisualize`. The snap keeps drafts
 in its own data directory and ships the tool as `ghvisualize.agent`.
 
+## Claude Code plan usage
+
+With a claude.ai Pro, Max or Ultra plan, ghvisualize can show how much of
+the plan's **5-hour** and **weekly** limits you have used, with the time to
+each reset, as small bars in the menu bar. Hover them for details (local
+reset times, how old the numbers are); click for the **Claude Code usage**
+window.
+
+There is no public API for plan usage, so the numbers come from Claude
+Code: it passes them to its [status line](https://code.claude.com/docs/en/statusline)
+command, and `ghvisualize-agent statusline` is such a command. ghvisualize
+never changes Claude Code's settings; add this to `~/.claude/settings.json`
+yourself, inside the top-level object:
+
+```json
+{
+  "statusLine": {
+    "type": "command",
+    "command": "ghvisualize-agent statusline"
+  }
+}
+```
+
+Use the full path if `ghvisualize-agent` is not on Claude Code's `PATH`;
+**Settings → Claude Code usage…** shows the entry for this installation
+(with the full path, or the Flatpak's `flatpak run
+--command=ghvisualize-agent org.radiotube.ghvisualize statusline`, or the
+snap's `ghvisualize.agent statusline`) and a **Copy** button. Claude Code
+runs the command at the start of a session and after each response; a
+`refreshInterval` (seconds) is not needed, since the numbers only change
+with responses. It prints a short status line for Claude Code to show
+(`Opus · ctx 25% · 5h 42% · 7d 18%`) and keeps the limits in
+`$XDG_RUNTIME_DIR/ghvisualize/claude-limits.json` (or `claude-limits.json` in
+the data directory without `XDG_RUNTIME_DIR`; `GHVISUALIZE_CLAUDE_LIMITS_FILE`
+overrides both). The file holds only the limits, when they changed and a
+short hash per session; nothing of your prompts or transcripts. Already have
+a status line script? `ghvisualize-agent statusline --help` shows how to pass
+its input on.
+
+Good to know:
+
+- The numbers appear after a session's first response, and only for
+  subscribers; with an API key there are none.
+- Usage outside Claude Code (claude.ai, the Claude apps) counts towards the
+  same limits but shows only after Claude Code's next response. When no
+  session has had a response for 30 minutes the bars turn grey and say how
+  old they are; a window whose reset time has passed disappears.
+- Several sessions may run at once, each with the numbers from its own
+  last response. A session repeating old numbers does not overwrite newer
+  ones from another.
+- Behind a Claude apps gateway with a spend limit, that limit shows too.
+- **Settings → Show Claude Code plan usage** turns the bars off.
+
 ## Instance key
 
 Every installation (one per user and machine) creates an **instance key** on
@@ -332,6 +385,9 @@ The Flatpak runs the **host's** `gh` and `git` through `flatpak-spawn --host`
 (hence `--talk-name=org.freedesktop.Flatpak`), so it uses your existing `gh`
 login and needs both tools installed on the host. It keeps its own config in
 `~/.var/app/org.radiotube.ghvisualize/config/ghvisualize/`.
+It may also use `$XDG_RUNTIME_DIR/ghvisualize`
+(`--filesystem=xdg-run/ghvisualize:create`), where `ghvisualize-agent
+statusline` keeps [Claude Code's plan usage](#claude-code-plan-usage).
 
 ### Snap
 

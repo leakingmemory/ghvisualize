@@ -318,6 +318,9 @@ fn run(raw: Vec<String>) -> Result<()> {
     if cmd == "phone-sync" {
         return run_phone_sync(rest, &args).map_err(with_hint);
     }
+    if cmd == "statusline" {
+        return run_statusline(rest, &args).map_err(with_hint);
+    }
     if ["ask", "answer", "questions", "withdraw"].contains(&cmd) {
         return questions::run(cmd, rest, &args).map_err(with_hint);
     }
@@ -393,6 +396,47 @@ fn run_phone_sync(rest: &[String], args: &Args) -> Result<()> {
     }
     if failed > 0 {
         bail!("{failed} of {} phone(s) did not sync", reports.len());
+    }
+    Ok(())
+}
+
+/// `statusline`: Claude Code's status line command. Prints a short line
+/// and keeps the plan's limits for the app. Whatever the input, it prints
+/// what it can and succeeds: Claude Code waits for it and shows its output.
+fn run_statusline(rest: &[String], args: &Args) -> Result<()> {
+    use ghvisualize::claude_limits;
+    use std::io::{IsTerminal, Write};
+    if let Some(x) = rest.first() {
+        usage!("unexpected argument {x:?}");
+    }
+    args.only(&[])?;
+    if std::io::stdin().is_terminal() {
+        usage!(
+            "statusline reads Claude Code's status line JSON on standard input; \
+             make it Claude Code's statusLine command"
+        );
+    }
+    let mut raw = Vec::new();
+    // A read error leaves what was read; the input is parsed or ignored.
+    let _ = std::io::stdin()
+        .take(claude_limits::MAX_INPUT)
+        .read_to_end(&mut raw);
+    let Some(report) = claude_limits::parse_report(&String::from_utf8_lossy(&raw)) else {
+        return Ok(());
+    };
+    // Print first: a run cancelled while writing has still shown its line.
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(out, "{}", report.status_line()).and_then(|()| out.flush());
+    drop(out);
+    if let Some(limits) = &report.rate_limits {
+        let written = claude_limits::state_path()
+            .context("no directory for the limits file")
+            .and_then(|path| {
+                claude_limits::record(&path, &report.session, limits, claude_limits::now())
+            });
+        if let Err(e) = written {
+            eprintln!("ghvisualize-agent statusline: {e:#}");
+        }
     }
     Ok(())
 }

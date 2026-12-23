@@ -22,10 +22,18 @@ pub struct Config {
     /// share of the window's height).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_list_height: Option<f32>,
+    /// Show Claude Code's plan usage (from `ghvisualize-agent statusline`)
+    /// in the menu bar.
+    #[serde(default = "yes")]
+    pub show_claude_limits: bool,
 }
 
 fn default_interval() -> u32 {
     15
+}
+
+fn yes() -> bool {
+    true
 }
 
 impl Default for Config {
@@ -35,6 +43,7 @@ impl Default for Config {
             refresh_minutes: default_interval(),
             git_fetch: false,
             task_list_height: None,
+            show_claude_limits: true,
         }
     }
 }
@@ -122,5 +131,17 @@ mod tests {
         };
         let back: Config = serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
         assert_eq!(back.task_list_height, Some(300.0));
+    }
+
+    #[test]
+    fn claude_limits_show_unless_turned_off() {
+        let c: Config = serde_json::from_str(r#"{"repos":[]}"#).unwrap();
+        assert!(c.show_claude_limits);
+        let c = Config {
+            show_claude_limits: false,
+            ..Config::default()
+        };
+        let back: Config = serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
+        assert!(!back.show_claude_limits);
     }
 }

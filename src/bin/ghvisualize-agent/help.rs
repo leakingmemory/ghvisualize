@@ -73,6 +73,9 @@ This installation:
   phone-sync  Sync with the paired phones now: send them the open
             questions and conversations, apply their answers and replies.
             The ghvisualize app does this every 20 seconds while it runs.
+  statusline  Claude Code's status line command: prints a short status
+            line and keeps the plan's usage limits (5-hour, weekly) for the
+            ghvisualize window's menu bar.
 
 <PR> is the pull request number (\"123\" or \"#123\").
 
@@ -311,6 +314,67 @@ messages already taken, against replays).
 
 Example:
   ghvisualize-agent phone-sync
+";
+
+pub const STATUSLINE: &str = "\
+ghvisualize-agent statusline: Claude Code plan usage for the ghvisualize window
+
+Usage:
+  ghvisualize-agent statusline < STATUS-JSON
+
+Set it as Claude Code's status line, in ~/.claude/settings.json (inside the
+top-level object):
+  \"statusLine\": {
+    \"type\": \"command\",
+    \"command\": \"ghvisualize-agent statusline\"
+  }
+
+Claude Code runs its status line command with JSON about the session on
+standard input and shows what the command prints. For claude.ai Pro, Max
+and Ultra subscribers, after the session's first response, the JSON holds
+the plan's limits: rate_limits.five_hour and rate_limits.seven_day, each with
+used_percentage (0-100) and resets_at (Unix seconds); behind a Claude apps
+gateway also rate_limits.spend_limit. This command:
+
+  1. Prints a short status line: the model, the context used and the
+     limits, e.g. \"Opus · ctx 25% · 5h 42% · 7d 18%\".
+  2. Keeps the limits in a small file, which the ghvisualize app shows in its
+     menu bar: 5-hour and weekly bars with the time to their reset. Nothing
+     else of the input is stored (no prompt, transcript, path or model); the
+     session id only as a short hash.
+
+Without rate_limits in the input (no subscription, or before the first
+response) the file is left as it is. Several sessions may run the command;
+each passes the limits as of its own last response, so a session's report
+counts only when it changed since that session's last one, and a session
+heard from for the first time can only raise a window's usage or start a
+later window.
+
+It never makes Claude Code wait: when another run holds the file's lock it
+skips writing. Problems go to standard error (claude --debug logs them);
+the exit status is 0 whatever the input. Run from a terminal, without
+input, it fails with a hint.
+
+The file: $XDG_RUNTIME_DIR/ghvisualize/claude-limits.json when that
+directory exists, else claude-limits.json in ghvisualize's data directory
+(~/.local/share/ghvisualize on Linux). GHVISUALIZE_CLAUDE_LIMITS_FILE
+overrides it (set it for the app as well).
+
+In the Flatpak the command is
+  flatpak run --command=ghvisualize-agent org.radiotube.ghvisualize statusline
+and in the snap
+  ghvisualize.agent statusline
+The app's Settings → Claude Code usage… shows the line for this
+installation, with a copy button.
+
+Already have a status line script? Pass its input on, e.g. in Bash:
+  input=$(cat)
+  printf '%s' \"$input\" | ghvisualize-agent statusline >/dev/null
+
+Example (a test that leaves the real file alone):
+  echo '{\"model\":{\"display_name\":\"Opus\"},\"rate_limits\":{\"five_hour\":
+    {\"used_percentage\":42,\"resets_at\":4102444800}}}' |
+    GHVISUALIZE_CLAUDE_LIMITS_FILE=/tmp/limits.json ghvisualize-agent statusline
 ";
 
 pub const AGENTS: &str = "\
@@ -890,6 +954,7 @@ pub fn command(name: &str) -> Option<&'static str> {
         "agents" => AGENTS,
         "instance-key" => INSTANCE_KEY,
         "phone-sync" => PHONE_SYNC,
+        "statusline" => STATUSLINE,
         "release" => RELEASE,
         "done" => DONE,
         "ask" => ASK,
@@ -909,7 +974,7 @@ pub fn command(name: &str) -> Option<&'static str> {
     })
 }
 
-pub const COMMANDS: [&str; 22] = [
+pub const COMMANDS: [&str; 23] = [
     "inbox",
     "take",
     "read",
@@ -919,6 +984,7 @@ pub const COMMANDS: [&str; 22] = [
     "agents",
     "instance-key",
     "phone-sync",
+    "statusline",
     "ask",
     "answer",
     "questions",
