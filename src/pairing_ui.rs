@@ -4,18 +4,197 @@
 //! Settings → Phone pairing: the bucket's settings, a pairing QR code, and
 //! confirming phones that answered it (see `pairing.rs`).
 
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::mpsc::{Receiver, Sender, channel};
-use std::time::{Duration, Instant};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui::{self, Color32, RichText, Sense, vec2};
 
 use crate::dropbox::{BlobStore, Mailbox, S3Config, S3Store};
 use crate::instance_key::InstanceKey;
 use crate::pairing::{self, PairRequest, PairingOffer, Peer};
+use crate::phone_sync::{self, PeerReport};
 use crate::sealed::ReceivingKeys;
 
 const POLL_EVERY: Duration = Duration::from_secs(5);
+
+/// What one sync pass found: a report per paired phone, or why none ran.
+type Pass = Result<Vec<PeerReport>, String>;
+
+/// Lines kept in the sync activity log.
+const LOG_LINES: usize = 30;
+
+/// Syncs with the paired phones on a background thread (see
+/// `phone_sync.rs`): when the app starts, every [`phone_sync::SYNC_EVERY`],
+/// and at once when asked.
+pub struct PhoneSync {
+    wake: Sender<()>,
+    rx: Receiver<Pass>,
+    /// When the last pass ended, and what it found.
+    last: Option<(SystemTime, Pass)>,
+    /// What the passes did, oldest first: only passes that did something
+    /// or failed in a new way.
+    log: Vec<(SystemTime, String)>,
+    /// The last failure logged for each phone ("" for the whole pass).
+    failures: HashMap<String, String>,
+    running: bool,
+}
+
+impl PhoneSync {
+    pub fn start(ctx: &egui::Context) -> Self {
+        let (wake, wake_rx) = channel::<()>();
+        let (tx, rx) = channel();
+        let ctx = ctx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("phone-sync".into())
+            .spawn(move || {
+                loop {
+                    let pass = phone_sync::sync_all().map_err(|e| format!("{e:#}"));
+                    if tx.send(pass).is_err() {
+                        return;
+                    }
+                    ctx.request_repaint();
+                    match wake_rx.recv_timeout(phone_sync::SYNC_EVERY) {
+                        Ok(()) | Err(RecvTimeoutError::Timeout) => {
+                            // Several requests while a pass ran need one pass.
+                            while wake_rx.try_recv().is_ok() {}
+                        }
+                        Err(RecvTimeoutError::Disconnected) => return,
+                    }
+                }
+            });
+        let mut sync = Self {
+            wake,
+            rx,
+            last: None,
+            log: Vec::new(),
+            failures: HashMap::new(),
+            running: spawned.is_ok(),
+        };
+        if let Err(e) = spawned {
+            sync.last = Some((SystemTime::now(), Err(format!("cannot start: {e}"))));
+        }
+        sync
+    }
+
+    /// Sync now rather than at the next turn.
+    pub fn sync_now(&mut self) {
+        if self.wake.send(()).is_ok() {
+            self.running = true;
+        }
+    }
+
+    /// Take what finished passes found. True when one applied something
+    /// from a phone (questions or conversations changed).
+    pub fn drain(&mut self) -> bool {
+        let mut applied = false;
+        while let Ok(pass) = self.rx.try_recv() {
+            self.running = false;
+            let now = SystemTime::now();
+            match &pass {
+                Ok(reports) => {
+                    self.failures.remove("");
+                    for r in reports {
+                        applied |= !r.applied.is_empty();
+                        let line = format!("{}: {}", r.name, r.summary());
+                        let new = match &r.error {
+                            // A failure is logged when it starts or changes.
+                            Some(e) => {
+                                self.failures.insert(r.fingerprint.clone(), e.clone())
+                                    != Some(e.clone())
+                            }
+                            None => {
+                                self.failures.remove(&r.fingerprint);
+                                r.summary() != "up to date"
+                            }
+                        };
+                        if new {
+                            self.log.push((now, line));
+                        }
+                    }
+                }
+                Err(e) => {
+                    if self.failures.insert(String::new(), e.clone()) != Some(e.clone()) {
+                        self.log.push((now, format!("Sync failed: {e}")));
+                    }
+                }
+            }
+            let excess = self.log.len().saturating_sub(LOG_LINES);
+            self.log.drain(..excess);
+            self.last = Some((now, pass));
+        }
+        applied
+    }
+
+    /// Why the last pass failed, for all phones or for one; None when it
+    /// worked (or there is no phone).
+    pub fn failure(&self) -> Option<String> {
+        match &self.last {
+            Some((_, Err(e))) => Some(e.clone()),
+            Some((_, Ok(reports))) => reports
+                .iter()
+                .find_map(|r| r.error.as_ref().map(|e| format!("{}: {e}", r.name))),
+            None => None,
+        }
+    }
+
+    /// What the last pass did for the phone with this fingerprint.
+    fn report(&self, fingerprint: &str) -> Option<(SystemTime, &PeerReport)> {
+        match &self.last {
+            Some((t, Ok(reports))) => reports
+                .iter()
+                .find(|r| r.fingerprint == fingerprint)
+                .map(|r| (*t, r)),
+            _ => None,
+        }
+    }
+
+    /// The sync's part of the pairing window, under the paired phones.
+    fn status_ui(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(!self.running, egui::Button::new("Sync now"))
+                .on_hover_text(format!(
+                    "Send the open questions and conversations to the phones and apply what \
+                     the phones sent. Happens by itself every {} seconds.",
+                    phone_sync::SYNC_EVERY.as_secs()
+                ))
+                .clicked()
+            {
+                self.sync_now();
+            }
+            if self.running {
+                ui.spinner();
+                ui.weak("Syncing…");
+            }
+        });
+        if let Some((_, Err(e))) = &self.last {
+            ui.colored_label(ui.visuals().error_fg_color, format!("Sync failed: {e}"));
+        }
+        if !self.log.is_empty() {
+            egui::CollapsingHeader::new("Sync activity")
+                .default_open(false)
+                .show(ui, |ui| {
+                    for (t, line) in self.log.iter().rev() {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.weak(ago(*t));
+                            ui.label(line);
+                        });
+                    }
+                });
+        }
+    }
+}
+
+fn ago(t: SystemTime) -> String {
+    let s = t.elapsed().unwrap_or_default().as_secs();
+    match s {
+        0..=59 => "just now".into(),
+        60..=3599 => format!("{}m ago", s / 60),
+        _ => format!("{}h ago", s / 3600),
+    }
+}
 
 enum Event {
     Status(String, bool),
@@ -271,7 +450,9 @@ impl PairingWindow {
         });
     }
 
-    fn drain(&mut self) {
+    /// Take the workers' events. True when a phone was trusted.
+    fn drain(&mut self) -> bool {
+        let mut accepted = false;
         while let Ok(ev) = self.rx.try_recv() {
             match ev {
                 Event::Status(s, err) => {
@@ -315,19 +496,24 @@ impl PairingWindow {
                     self.busy = false;
                     self.status = Some((format!("Paired with {}.", peer.name), false));
                     self.reload_peers();
+                    accepted = true;
                 }
             }
         }
+        accepted
     }
 
-    pub fn show(&mut self, ctx: &egui::Context) {
+    pub fn show(&mut self, ctx: &egui::Context, sync: &mut PhoneSync) {
         if !self.open {
             return;
         }
         if !self.loaded {
             self.load();
         }
-        self.drain();
+        if self.drain() {
+            // Send the new phone what is open right away.
+            sync.sync_now();
+        }
         // While a code is shown, look for answers every few seconds.
         if self.offer.is_some() && !self.polling {
             let due = self.last_poll.is_none_or(|t| t.elapsed() >= POLL_EVERY);
@@ -344,7 +530,7 @@ impl PairingWindow {
             .default_width(520.0)
             .resizable(true)
             .show(ctx, |ui| {
-                egui::ScrollArea::vertical().show(ui, |ui| self.contents(ui, ctx));
+                egui::ScrollArea::vertical().show(ui, |ui| self.contents(ui, ctx, sync));
             });
         self.open = open;
         if !self.open {
@@ -354,7 +540,7 @@ impl PairingWindow {
         }
     }
 
-    fn contents(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+    fn contents(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, sync: &mut PhoneSync) {
         ui.label(
             "Pair a phone through an S3-compatible bucket (AWS S3, Cloudflare R2, Backblaze \
              B2, MinIO…). Everything in the bucket is encrypted and signed end to end; the \
@@ -499,13 +685,34 @@ impl PairingWindow {
             egui::CollapsingHeader::new(RichText::new("Paired").strong())
                 .default_open(true)
                 .show(ui, |ui| {
+                    ui.weak(
+                        "Paired phones get the pending questions and open conversations, and \
+                         what you answer or reply on a phone comes back here.",
+                    );
                     for p in &self.peers {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(&p.name).strong());
                             ui.weak(format!("paired {}", p.paired_at));
                         });
                         ui.monospace(&p.fingerprint);
+                        match sync.report(&p.fingerprint) {
+                            Some((t, r)) => match &r.error {
+                                Some(e) => {
+                                    ui.colored_label(
+                                        ui.visuals().error_fg_color,
+                                        format!("Last sync {}: failed: {e}", ago(t)),
+                                    );
+                                }
+                                None => {
+                                    ui.weak(format!("Last sync {}: {}", ago(t), r.summary()));
+                                }
+                            },
+                            None => {
+                                ui.weak("Not synced yet");
+                            }
+                        }
                     }
+                    sync.status_ui(ui);
                 });
         }
 
@@ -551,5 +758,115 @@ fn draw_qr(ui: &mut egui::Ui, width: usize, dark: &[bool]) {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A PhoneSync fed passes by hand instead of by its thread.
+    fn fed(passes: Vec<Pass>) -> PhoneSync {
+        let (wake, _) = channel();
+        let (tx, rx) = channel();
+        for p in passes {
+            tx.send(p).unwrap();
+        }
+        PhoneSync {
+            wake,
+            rx,
+            last: None,
+            log: Vec::new(),
+            failures: HashMap::new(),
+            running: false,
+        }
+    }
+
+    fn report() -> PeerReport {
+        PeerReport {
+            name: "Phone".into(),
+            fingerprint: "SHA256:abc".into(),
+            ..PeerReport::default()
+        }
+    }
+
+    #[test]
+    fn the_log_keeps_what_syncs_did_and_each_new_failure_once() {
+        let did = PeerReport {
+            applied: vec!["q9 answered: Yes".into()],
+            sent: vec!["question:q9".into()],
+            ..report()
+        };
+        let offline = PeerReport {
+            error: Some("offline".into()),
+            ..report()
+        };
+        let mut sync = fed(vec![
+            Ok(vec![report()]),
+            Ok(vec![did]),
+            Ok(vec![offline.clone()]),
+            Ok(vec![offline.clone()]),
+            Err("no bucket".into()),
+            Err("no bucket".into()),
+        ]);
+        assert!(sync.drain(), "a pass applied something");
+        let lines: Vec<&str> = sync.log.iter().map(|(_, l)| l.as_str()).collect();
+        assert_eq!(
+            lines,
+            [
+                "Phone: applied q9 answered: Yes; sent question:q9",
+                "Phone: failed: offline",
+                "Sync failed: no bucket",
+            ]
+        );
+        assert_eq!(sync.failure().as_deref(), Some("no bucket"));
+        // Fixed: no failure shown; a later failure is logged again.
+        let mut sync = fed(vec![Ok(vec![offline.clone()]), Ok(vec![report()])]);
+        assert!(!sync.drain());
+        assert_eq!(sync.failure(), None);
+        assert!(sync.report("SHA256:abc").is_some());
+        let mut sync = fed(vec![Ok(vec![offline])]);
+        sync.drain();
+        assert_eq!(sync.failure().as_deref(), Some("Phone: offline"));
+    }
+
+    /// The pairing window with a paired phone and its sync, drawn without
+    /// a window.
+    #[test]
+    fn the_window_shows_each_phones_sync() {
+        let ctx = egui::Context::default();
+        let mut window = PairingWindow {
+            open: true,
+            loaded: true,
+            peers: vec![Peer {
+                name: "Phone".into(),
+                public_key: String::new(),
+                fingerprint: "SHA256:abc".into(),
+                prefix: "ghvisualize/0011".into(),
+                paired_at: "2026-12-22T10:00:00Z".into(),
+            }],
+            ..PairingWindow::default()
+        };
+        let mut sync = fed(vec![Ok(vec![PeerReport {
+            sent: vec!["question:q9".into()],
+            ..report()
+        }])]);
+        sync.drain();
+        for frame in 0..3 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1200.0, 800.0),
+                )),
+                time: Some(frame as f64),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                window.show(ui.ctx(), &mut sync);
+            });
+            out.textures_delta.clear();
+        }
+        assert!(window.open);
+        assert_eq!(sync.log.len(), 1);
     }
 }

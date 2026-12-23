@@ -222,12 +222,19 @@ pub fn conversations_dir() -> Option<PathBuf> {
 }
 
 pub fn conversation_path(id: &str) -> Result<PathBuf> {
+    conversation_path_in(
+        &conversations_dir().context("no data directory for conversations")?,
+        id,
+    )
+}
+
+/// The file of conversation `id` in `dir`; fails unless `id` is a
+/// conversation id.
+pub fn conversation_path_in(dir: &Path, id: &str) -> Result<PathBuf> {
     if !id.starts_with('t') || id.len() < 2 || !id[1..].chars().all(|c| c.is_ascii_digit()) {
         bail!("{id:?} is not a conversation id (t1, t2, …)");
     }
-    Ok(conversations_dir()
-        .context("no data directory for conversations")?
-        .join(format!("{id}.json")))
+    Ok(dir.join(format!("{id}.json")))
 }
 
 pub fn load(path: &Path) -> Result<Option<Conversation>> {
@@ -268,16 +275,29 @@ pub fn create(
     first: &str,
     attachments: &[String],
 ) -> Result<String> {
+    let dir = conversations_dir().context("no data directory for conversations")?;
+    create_in(&dir, kind, title, to, context, first, attachments)
+}
+
+/// [`create`] in `dir`.
+pub fn create_in(
+    dir: &Path,
+    kind: ConvKind,
+    title: &str,
+    to: &str,
+    context: Option<QuestionContext>,
+    first: &str,
+    attachments: &[String],
+) -> Result<String> {
     if first.trim().is_empty() {
         bail!("the message is empty");
     }
-    let dir = conversations_dir().context("no data directory for conversations")?;
-    let last = list_in(&dir)
+    let last = list_in(dir)
         .iter()
         .filter_map(|(_, c)| c.id[1..].parse::<u64>().ok())
         .max()
         .unwrap_or(0);
-    let (id, path) = crate::agent::claim_numbered_file(&dir, "t", last)?;
+    let (id, path) = crate::agent::claim_numbered_file(dir, "t", last)?;
     let title = match title.trim() {
         "" => first
             .lines()
@@ -307,7 +327,8 @@ pub fn list() -> Vec<(PathBuf, Conversation)> {
     conversations_dir().map(|d| list_in(&d)).unwrap_or_default()
 }
 
-fn list_in(dir: &Path) -> Vec<(PathBuf, Conversation)> {
+/// Every conversation in `dir`, oldest first.
+pub fn list_in(dir: &Path) -> Vec<(PathBuf, Conversation)> {
     let mut out: Vec<(PathBuf, Conversation)> = std::fs::read_dir(dir)
         .into_iter()
         .flatten()

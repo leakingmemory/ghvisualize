@@ -248,8 +248,8 @@ post-quantum); a signature counts only if both halves verify.
 - `ghvisualize-agent instance-key [--json]` prints the public key and
   fingerprint.
 
-For store-and-forward transports (planned: drop folders in an S3-compatible
-bucket, for a phone app), each instance also has **receiving keys** for X-Wing
+For store-and-forward transports (drop folders in an S3-compatible bucket,
+for the phone app), each instance also has **receiving keys** for X-Wing
 (X25519 + ML-KEM-768), published in certificates signed by the instance key.
 They rotate weekly and are deleted after 30 days. A message is encrypted to
 the recipient's current receiving key (HKDF-SHA256, ChaCha20-Poly1305) and
@@ -265,6 +265,28 @@ phone checks the desktop's full key in the bucket against the fingerprint and
 answers with a request only the code's secret can make. You trust the phone
 after comparing its fingerprint on both screens; paired phones are kept in
 `instance/peers.json`.
+
+**Phone sync.** While ghvisualize runs, it syncs with every paired phone
+every 20 seconds; `ghvisualize-agent phone-sync` does one sync on demand
+(for when the app is not running). Each sync:
+
+- sends the phone every pending question and open conversation that changed
+  since it was last sent, and the final state of those the phone has that
+  are no longer open (answered, declined, withdrawn, dismissed);
+- applies what you did on the phone, as the app's own dialogs would:
+  answering or declining a question, asking further in a conversation,
+  dismissing one, and notes, which become a new question for the agents.
+  What cannot be applied (the question was answered meanwhile, say) goes
+  back to the phone as a note saying why;
+- publishes this desktop's receiving key again when it rotates (weekly), and
+  daily anyway, so the phone always has a current key to encrypt to.
+
+**Settings → Phone pairing…** shows each phone's last sync and, under "Sync
+activity", what the recent syncs did; when a sync fails, the menu bar says
+"phone sync failed". What was sent to a phone is remembered in
+`instance/sync-<id>.json`, the ids of its messages already taken (against
+replays) in `instance/seen-<id>.json`. The messages' format is described in
+`src/phone_sync.rs`.
 
 ## Installing
 

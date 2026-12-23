@@ -1,0 +1,1381 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jan-Espen Oversand <sigsegv@radiotube.org>
+
+//! Keeping paired phones up to date through the drop-box (`dropbox.rs`),
+//! and applying what the user does on them.
+//!
+//! One pass ([`sync_all`]; the app runs one every [`SYNC_EVERY`], and
+//! `ghvisualize-agent phone-sync` runs one on demand) does this for each
+//! phone in `peers.json`:
+//!
+//! 1. It publishes this desktop's receiving-key certificate when the key
+//!    has rotated, and once a day anyway, so the phone always has a current
+//!    key to seal to (a certificate is valid for 14 days, keys rotate
+//!    weekly).
+//! 2. It takes the phone's messages from the inbox and applies them to the
+//!    questions and conversations the app and `ghvisualize-agent` use: an
+//!    answer to a question, a reply in a conversation, dismissing one, or a
+//!    note, which starts a new conversation for the agents. An action that
+//!    cannot be applied (the question was answered meanwhile, say) is sent
+//!    back to the phone as a note saying why.
+//! 3. It sends every open question and conversation whose content changed
+//!    since it was last sent. Once an item is no longer open (answered,
+//!    declined, withdrawn, dismissed), its final state is sent once, if the
+//!    phone had it.
+//!
+//! The plaintext of each sealed message is UTF-8 JSON with a `type`, as the
+//! phone app defines it (`protocol/Envelope.kt`). Desktop to phone:
+//! ```text
+//! {"v":1,"type":"question","question":{…the question's JSON…}}
+//! {"v":1,"type":"conversation","conversation":{…the conversation's JSON…}}
+//! {"v":1,"type":"text","body":"…"}
+//! ```
+//! Phone to desktop:
+//! ```text
+//! {"v":1,"type":"answer","question_id":"q3","status":"answered","choices":["…"],"text":"…"}
+//! {"v":1,"type":"reply","body":"…","conversation_id":"t3"}
+//! {"v":1,"type":"dismiss","conversation_id":"t3"}
+//! {"v":1,"type":"text","body":"…"}
+//! ```
+//! (`status` is `answered` or `declined`.) Like the phone, a plaintext that
+//! is not such JSON counts as a text.
+//!
+//! The phone keeps one copy of each question and conversation: the one sent
+//! last (by `sent_at`, in seconds). So a new version of an item goes out
+//! no earlier than the second after the previous one.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::conversation::{self, Author, ConvKind, ConvStatus, Conversation};
+use crate::dropbox::{BlobStore, Mailbox, S3Config, S3Store, short_id};
+use crate::instance_key::InstanceKey;
+use crate::pairing::{self, Peer};
+use crate::question::{self, Question, Status};
+use crate::sealed::{self, ReceivingKeys};
+
+/// How often the app syncs while it runs (the phone app polls about as
+/// often while it is open).
+pub const SYNC_EVERY: Duration = Duration::from_secs(20);
+/// The receiving-key certificate is published again after this long even
+/// when the key has not rotated, in case the object was lost.
+const REPUBLISH_AFTER: u64 = 24 * 3600;
+/// A sync lock older than this was left by a process that died.
+const STALE_LOCK: Duration = Duration::from_secs(600);
+
+/// A message for the phone.
+#[derive(Serialize)]
+struct Outgoing<'a> {
+    v: u32,
+    #[serde(rename = "type")]
+    kind: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    question: Option<&'a Question>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    conversation: Option<&'a Conversation>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    body: Option<&'a str>,
+}
+
+impl<'a> Outgoing<'a> {
+    fn new(kind: &'a str) -> Self {
+        Self {
+            v: 1,
+            kind,
+            question: None,
+            conversation: None,
+            body: None,
+        }
+    }
+
+    fn encode(&self) -> Vec<u8> {
+        serde_json::to_vec(self).expect("plain data serializes")
+    }
+}
+
+/// The plaintext of a question for the phone.
+pub fn question_message(q: &Question) -> Vec<u8> {
+    Outgoing {
+        question: Some(q),
+        ..Outgoing::new("question")
+    }
+    .encode()
+}
+
+/// The plaintext of a conversation for the phone.
+pub fn conversation_message(c: &Conversation) -> Vec<u8> {
+    Outgoing {
+        conversation: Some(c),
+        ..Outgoing::new("conversation")
+    }
+    .encode()
+}
+
+/// The plaintext of a note for the phone.
+pub fn text_message(body: &str) -> Vec<u8> {
+    Outgoing {
+        body: Some(body),
+        ..Outgoing::new("text")
+    }
+    .encode()
+}
+
+/// A message from the phone, as JSON; unknown fields are ignored.
+#[derive(Deserialize)]
+struct Incoming {
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
+    question_id: Option<String>,
+    #[serde(default)]
+    conversation_id: Option<String>,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    choices: Option<Vec<String>>,
+    #[serde(default)]
+    text: Option<String>,
+}
+
+/// What the user did on the phone.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Action {
+    /// Answered (or declined) a question.
+    Answer {
+        question: String,
+        status: Status,
+        choices: Vec<String>,
+        text: String,
+    },
+    /// Asked further in a conversation.
+    Reply { conversation: String, body: String },
+    /// Closed a conversation.
+    Dismiss { conversation: String },
+    /// Sent a note to the desktop.
+    Note { body: String },
+}
+
+impl Action {
+    /// The action in a message from the phone, or why it is not one.
+    pub fn parse(plaintext: &[u8]) -> Result<Self, String> {
+        let text = String::from_utf8_lossy(plaintext);
+        let Ok(e) = serde_json::from_str::<Incoming>(&text) else {
+            // Like the phone: anything that is not an envelope is a text.
+            return Ok(Action::Note {
+                body: text.trim().to_string(),
+            });
+        };
+        let kind = e.kind.as_str();
+        let need = |v: Option<String>, field: &str| {
+            v.map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| format!("a {kind:?} message without {field}"))
+        };
+        match kind {
+            "answer" => {
+                let status = match e.status.as_deref() {
+                    Some("answered") => Status::Answered,
+                    Some("declined") => Status::Declined,
+                    other => return Err(format!("an answer with the status {other:?}")),
+                };
+                Ok(Action::Answer {
+                    question: need(e.question_id, "question_id")?,
+                    status,
+                    choices: e.choices.unwrap_or_default(),
+                    text: e.text.unwrap_or_default(),
+                })
+            }
+            "reply" => Ok(Action::Reply {
+                conversation: need(e.conversation_id, "conversation_id")?,
+                body: need(e.body, "a body")?,
+            }),
+            "dismiss" => Ok(Action::Dismiss {
+                conversation: need(e.conversation_id, "conversation_id")?,
+            }),
+            "text" => Ok(Action::Note {
+                body: need(e.body, "a body")?,
+            }),
+            other => Err(format!("a message of the unknown type {other:?}")),
+        }
+    }
+}
+
+/// Where the questions and conversations are, and the per-phone files.
+#[derive(Clone, Debug)]
+pub struct Local {
+    pub questions: PathBuf,
+    pub conversations: PathBuf,
+    /// The instance directory: what was sent to each phone
+    /// (`sync-<id>.json`) and the ids of the messages taken from it
+    /// (`seen-<id>.json`).
+    pub state: PathBuf,
+}
+
+impl Local {
+    /// The directories the app and `ghvisualize-agent` use.
+    pub fn default_dirs() -> Result<Self> {
+        Ok(Self {
+            questions: question::questions_dir().context("no data directory for questions")?,
+            conversations: conversation::conversations_dir()
+                .context("no data directory for conversations")?,
+            state: crate::instance_key::key_dir().context("no data directory")?,
+        })
+    }
+
+    fn file(&self, kind: &str, peer: &str, ext: &str) -> PathBuf {
+        self.state.join(format!("{kind}-{peer}.{ext}"))
+    }
+}
+
+/// What applying an action came to.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Outcome {
+    /// Done; says what was done.
+    Applied(String),
+    /// Not applied; says why.
+    Refused(String),
+}
+
+/// A reason not to apply an action, raised inside an update.
+#[derive(Debug)]
+struct Refusal(String);
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Refusal {}
+
+fn refuse(why: impl Into<String>) -> anyhow::Error {
+    anyhow::Error::new(Refusal(why.into()))
+}
+
+/// A refusal raised inside an update becomes an outcome; other errors
+/// (I/O, locks) stay errors, so the message is kept and tried again.
+fn settle(result: Result<String>) -> Result<Outcome> {
+    match result {
+        Ok(done) => Ok(Outcome::Applied(done)),
+        Err(e) => match e.downcast_ref::<Refusal>() {
+            Some(r) => Ok(Outcome::Refused(r.0.clone())),
+            None => Err(e),
+        },
+    }
+}
+
+/// Apply an action to the questions and conversations in `local`, as the
+/// app's own dialogs would.
+pub fn apply(action: &Action, local: &Local) -> Result<Outcome> {
+    match action {
+        Action::Answer {
+            question: id,
+            status,
+            choices,
+            text,
+        } => {
+            let Ok(path) = question::question_path_in(&local.questions, id) else {
+                return Ok(Outcome::Refused(format!("{id:?} is not a question id")));
+            };
+            if question::load(&path)?.is_none() {
+                return Ok(Outcome::Refused(format!(
+                    "there is no question {id} on the desktop"
+                )));
+            }
+            settle(question::update(&path, |q| {
+                if q.status != Status::Pending {
+                    return Err(refuse(format!("{id} is already {}", q.status.name())));
+                }
+                let choices = match status {
+                    Status::Answered => {
+                        q.check_answer(choices, text)
+                            .map_err(|e| refuse(format!("the answer to {id} does not fit: {e}")))?;
+                        choices.clone()
+                    }
+                    _ => Vec::new(),
+                };
+                let what = match (*status, choices.is_empty()) {
+                    (Status::Declined, _) => format!("{id} declined"),
+                    (_, true) => format!("{id} answered"),
+                    (_, false) => format!("{id} answered: {}", choices.join(", ")),
+                };
+                q.set_answer(*status, choices, text);
+                Ok(what)
+            }))
+        }
+        Action::Reply {
+            conversation: id,
+            body,
+        } => {
+            let Some(path) = conversation_file(local, id)? else {
+                return Ok(Outcome::Refused(format!(
+                    "there is no conversation {id} on the desktop"
+                )));
+            };
+            settle(conversation::update(&path, |c| {
+                if c.status == ConvStatus::Dismissed {
+                    return Err(refuse(format!(
+                        "{id} was dismissed, so this was not added: {body}"
+                    )));
+                }
+                c.add(Author::User, "", body);
+                Ok(format!("replied in {id}"))
+            }))
+        }
+        Action::Dismiss { conversation: id } => {
+            let Some(path) = conversation_file(local, id)? else {
+                return Ok(Outcome::Refused(format!(
+                    "there is no conversation {id} on the desktop"
+                )));
+            };
+            settle(conversation::update(&path, |c| {
+                c.status = ConvStatus::Dismissed;
+                Ok(format!("dismissed {id}"))
+            }))
+        }
+        Action::Note { body } => {
+            if body.trim().is_empty() {
+                return Ok(Outcome::Refused("an empty note".into()));
+            }
+            let id = conversation::create_in(
+                &local.conversations,
+                ConvKind::Question,
+                "",
+                "",
+                None,
+                body,
+                &[],
+            )?;
+            Ok(Outcome::Applied(format!("note: started {id}")))
+        }
+    }
+}
+
+/// The file of an existing conversation; None when there is none.
+fn conversation_file(local: &Local, id: &str) -> Result<Option<PathBuf>> {
+    let Ok(path) = conversation::conversation_path_in(&local.conversations, id) else {
+        return Ok(None);
+    };
+    Ok(conversation::load(&path)?.map(|_| path))
+}
+
+/// What was last sent to a phone, kept in `sync-<id>.json`.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct SyncState {
+    /// The receiving key (its key id, hex) last published for the phone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    key: Option<String>,
+    /// When it was published (Unix seconds).
+    #[serde(default)]
+    key_at: u64,
+    /// The version of each item last sent ("question:q3",
+    /// "conversation:t2"): a digest of the message and when it was sent.
+    #[serde(default)]
+    sent: BTreeMap<String, Sent>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Sent {
+    digest: String,
+    at: u64,
+}
+
+impl SyncState {
+    fn load(path: &Path) -> Result<Self> {
+        match fs::read_to_string(path) {
+            Ok(t) => {
+                serde_json::from_str(&t).with_context(|| format!("parsing {}", path.display()))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+        }
+    }
+
+    fn save(&self, path: &Path) -> Result<()> {
+        crate::agent::write_atomic(path, serde_json::to_string_pretty(self)?.as_bytes())
+    }
+}
+
+/// A question or conversation as the phone gets it.
+struct Item {
+    key: String,
+    message: Vec<u8>,
+    digest: String,
+    /// Waiting for the user or an agent: always sent; closed ones only to
+    /// update a phone that has them.
+    open: bool,
+}
+
+fn items(local: &Local) -> Vec<Item> {
+    let questions = question::list_in(&local.questions)
+        .into_iter()
+        .map(|(_, q)| {
+            (
+                format!("question:{}", q.id),
+                question_message(&q),
+                q.status == Status::Pending,
+            )
+        });
+    let conversations = conversation::list_in(&local.conversations)
+        .into_iter()
+        .map(|(_, c)| {
+            (
+                format!("conversation:{}", c.id),
+                conversation_message(&c),
+                c.status == ConvStatus::Open,
+            )
+        });
+    questions
+        .chain(conversations)
+        .map(|(key, message, open)| Item {
+            key,
+            digest: hex(&Sha256::digest(&message)),
+            message,
+            open,
+        })
+        .collect()
+}
+
+/// What one pass did for one phone.
+#[derive(Debug, Default, Clone, PartialEq, Serialize)]
+pub struct PeerReport {
+    pub name: String,
+    pub fingerprint: String,
+    /// This desktop's receiving key was published (rotated, or the daily
+    /// refresh).
+    pub published_key: bool,
+    /// The phone's actions applied, described.
+    pub applied: Vec<String>,
+    /// The phone's actions not applied, with why (the phone is told too).
+    pub refused: Vec<String>,
+    /// Objects in the phone's messages folder that did not verify or were
+    /// replays; deleted.
+    pub rejected: Vec<String>,
+    /// What was sent: "question:q3", "conversation:t2", or "note".
+    pub sent: Vec<String>,
+    /// Items changed again within the second they were last sent; they go
+    /// out with the next pass.
+    pub deferred: Vec<String>,
+    /// Why the pass stopped early.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl PeerReport {
+    /// One line for people, e.g. "sent question:q9; applied q9 answered".
+    pub fn summary(&self) -> String {
+        let mut parts = Vec::new();
+        if self.published_key {
+            parts.push("published this desktop's key".to_string());
+        }
+        if !self.applied.is_empty() {
+            parts.push(format!("applied {}", self.applied.join("; ")));
+        }
+        if !self.refused.is_empty() {
+            parts.push(format!("not applied: {}", self.refused.join("; ")));
+        }
+        if !self.sent.is_empty() {
+            parts.push(format!("sent {}", self.sent.join(", ")));
+        }
+        if !self.rejected.is_empty() {
+            parts.push(format!(
+                "refused {} object(s) that did not verify",
+                self.rejected.len()
+            ));
+        }
+        if let Some(e) = &self.error {
+            parts.push(format!("failed: {e}"));
+        }
+        if parts.is_empty() {
+            "up to date".to_string()
+        } else {
+            parts.join("; ")
+        }
+    }
+}
+
+/// One pass for one phone: publish this desktop's receiving key if due,
+/// apply the phone's messages, send what changed.
+pub fn sync_peer<S: BlobStore>(
+    store: S,
+    peer: &Peer,
+    me: &InstanceKey,
+    keys: &ReceivingKeys,
+    local: &Local,
+    now: u64,
+) -> PeerReport {
+    let mut report = PeerReport {
+        name: peer.name.clone(),
+        fingerprint: peer.fingerprint.clone(),
+        ..PeerReport::default()
+    };
+    if let Err(e) = sync_peer_in(store, peer, me, keys, local, now, &mut report) {
+        report.error = Some(format!("{e:#}"));
+    }
+    report
+}
+
+fn sync_peer_in<S: BlobStore>(
+    store: S,
+    peer: &Peer,
+    me: &InstanceKey,
+    keys: &ReceivingKeys,
+    local: &Local,
+    now: u64,
+    report: &mut PeerReport,
+) -> Result<()> {
+    let phone = peer.key()?;
+    let id = short_id(&phone);
+    crate::instance_key::create_dir_private(&local.state)?;
+    let Some(_lock) = TryLock::new(&local.file("sync", &id, "lock"))? else {
+        bail!("another phone sync is running");
+    };
+    let state_path = local.file("sync", &id, "json");
+    let mut state = SyncState::load(&state_path)?;
+    let mailbox = Mailbox::new(
+        store,
+        &peer.prefix,
+        me,
+        keys,
+        phone,
+        local.file("seen", &id, "json"),
+    );
+
+    // 1. This desktop's receiving key.
+    let key = hex(&keys.current().key_id());
+    if state.key.as_deref() != Some(key.as_str())
+        || now.saturating_sub(state.key_at) >= REPUBLISH_AFTER
+    {
+        mailbox
+            .publish_cert()
+            .context("publishing this desktop's key")?;
+        state.key = Some(key);
+        state.key_at = now;
+        state.save(&state_path)?;
+        report.published_key = true;
+    }
+
+    // 2. What the user did on the phone.
+    let mut notes = Vec::new();
+    let mut refused = Vec::new();
+    let mut applied = Vec::new();
+    let received = mailbox
+        .receive_each(now, |m| {
+            let outcome = match Action::parse(&m.plaintext) {
+                Ok(action) => apply(&action, local)?,
+                Err(why) => Outcome::Refused(why),
+            };
+            match outcome {
+                Outcome::Applied(what) => applied.push(what),
+                Outcome::Refused(why) => {
+                    notes.push(sentence(&format!("Not done on the desktop: {why}")));
+                    refused.push(why);
+                }
+            }
+            Ok(())
+        })
+        .context("taking the phone's messages");
+    report.applied = applied;
+    report.refused = refused;
+    // When taking messages failed partway, what was applied before is still
+    // confirmed to the phone below; the error is reported after that.
+    let receive_error = match received {
+        Ok(rejected) => {
+            report.rejected = rejected;
+            None
+        }
+        Err(e) => Some(e),
+    };
+
+    // 3. What changed here.
+    let items = items(local);
+    let known: BTreeSet<&str> = items.iter().map(|i| i.key.as_str()).collect();
+    let before = state.sent.len();
+    state.sent.retain(|k, _| known.contains(k.as_str()));
+    let pruned = state.sent.len() != before;
+    let due: Vec<&Item> = items
+        .iter()
+        .filter(|i| match state.sent.get(&i.key) {
+            Some(s) => s.digest != i.digest,
+            None => i.open,
+        })
+        .collect();
+    if !due.is_empty() || !notes.is_empty() {
+        let (cert, phone_key) = mailbox.peer_key(now).context(
+            "the phone's receiving key (open the app on the phone so it publishes a current one)",
+        )?;
+        for note in &notes {
+            mailbox.send_to(&cert, &phone_key, &text_message(note), now)?;
+            report.sent.push("note".into());
+        }
+        for item in due {
+            // The phone keeps the version sent last; two in one second
+            // could arrive in either order.
+            if state.sent.get(&item.key).is_some_and(|s| s.at >= now) {
+                report.deferred.push(item.key.clone());
+                continue;
+            }
+            mailbox.send_to(&cert, &phone_key, &item.message, now)?;
+            state.sent.insert(
+                item.key.clone(),
+                Sent {
+                    digest: item.digest.clone(),
+                    at: now,
+                },
+            );
+            state.save(&state_path)?;
+            report.sent.push(item.key.clone());
+        }
+    }
+    if pruned {
+        state.save(&state_path)?;
+    }
+    match receive_error {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
+/// `text` ending with a full stop (unless it ends with punctuation already).
+fn sentence(text: &str) -> String {
+    let text = text.trim_end();
+    if text.ends_with(['.', '!', '?']) {
+        text.to_string()
+    } else {
+        format!("{text}.")
+    }
+}
+
+/// One pass for every paired phone, with the app's files and the bucket
+/// in `s3.json`. Without paired phones there is nothing to do.
+pub fn sync_all() -> Result<Vec<PeerReport>> {
+    let peers_path = pairing::peers_path().context("no data directory")?;
+    let peers = pairing::load_peers(&peers_path)?;
+    if peers.is_empty() {
+        return Ok(Vec::new());
+    }
+    let local = Local::default_dirs()?;
+    let config_path = S3Config::path().context("no data directory")?;
+    let config = S3Config::load(&config_path)
+        .context("the bucket settings (Settings → Phone pairing… in ghvisualize)")?;
+    let store = S3Store::new(&config)?;
+    let me = InstanceKey::load_or_create()?;
+    let keys = ReceivingKeys::load_or_rotate(&me)?;
+    let now = sealed::now();
+    Ok(peers
+        .iter()
+        .map(|peer| sync_peer(&store, peer, &me, &keys, &local, now))
+        .collect())
+}
+
+/// A lock file that is taken or not, without waiting: a sync that finds
+/// another one running skips its pass.
+struct TryLock(PathBuf);
+
+impl TryLock {
+    fn new(path: &Path) -> Result<Option<Self>> {
+        for _ in 0..2 {
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)
+            {
+                Ok(_) => return Ok(Some(Self(path.to_path_buf()))),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let stale = fs::metadata(path)
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .and_then(|t| t.elapsed().ok())
+                        .is_some_and(|age| age > STALE_LOCK);
+                    if !stale {
+                        return Ok(None);
+                    }
+                    let _ = fs::remove_file(path);
+                }
+                Err(e) => return Err(e).with_context(|| format!("locking {}", path.display())),
+            }
+        }
+        Ok(None)
+    }
+}
+
+impl Drop for TryLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dropbox::DirStore;
+    use crate::question::{Choice, TextAnswer};
+
+    const T: u64 = 1_800_000_000;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "ghvisualize-phone-sync-test-{name}-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        dir
+    }
+
+    /// A desktop with its own questions and conversations, a phone, and a
+    /// folder as the bucket between them.
+    struct World {
+        root: PathBuf,
+        local: Local,
+        desktop: InstanceKey,
+        phone: InstanceKey,
+        phone_keys: ReceivingKeys,
+        peer: Peer,
+    }
+
+    const PREFIX: &str = "ghvisualize/0011";
+
+    impl World {
+        fn new(name: &str) -> Self {
+            let root = scratch(name);
+            let local = Local {
+                questions: root.join("questions"),
+                conversations: root.join("conversations"),
+                state: root.join("instance"),
+            };
+            let desktop = InstanceKey::load_or_create_in(&local.state).unwrap();
+            let phone = InstanceKey::load_or_create_in(&root.join("phone")).unwrap();
+            let phone_keys =
+                ReceivingKeys::load_or_rotate_in(&root.join("phone/kem"), &phone, T).unwrap();
+            let peer = Peer {
+                name: "Phone".into(),
+                public_key: phone.public().to_line("").trim().to_string(),
+                fingerprint: phone.public().fingerprint(),
+                prefix: PREFIX.into(),
+                paired_at: "2027-01-15T08:00:00Z".into(),
+            };
+            Self {
+                root,
+                local,
+                desktop,
+                phone,
+                phone_keys,
+                peer,
+            }
+        }
+
+        fn store(&self) -> DirStore {
+            DirStore::new(self.root.join("bucket"))
+        }
+
+        fn desktop_keys(&self, now: u64) -> ReceivingKeys {
+            ReceivingKeys::load_or_rotate_in(&self.local.state.join("kem"), &self.desktop, now)
+                .unwrap()
+        }
+
+        fn sync(&self, now: u64) -> PeerReport {
+            let keys = self.desktop_keys(now);
+            sync_peer(
+                self.store(),
+                &self.peer,
+                &self.desktop,
+                &keys,
+                &self.local,
+                now,
+            )
+        }
+
+        fn phone_mailbox(&self) -> Mailbox<'_, DirStore> {
+            Mailbox::new(
+                self.store(),
+                PREFIX,
+                &self.phone,
+                &self.phone_keys,
+                self.desktop.public().clone(),
+                self.root.join("phone/seen.json"),
+            )
+        }
+
+        /// What the phone takes from its inbox, as JSON.
+        fn phone_receives(&self, now: u64) -> Vec<serde_json::Value> {
+            let got = self.phone_mailbox().receive(now).unwrap();
+            assert!(got.rejected.is_empty(), "{:?}", got.rejected);
+            got.messages
+                .iter()
+                .map(|m| serde_json::from_slice(&m.plaintext).unwrap())
+                .collect()
+        }
+
+        /// The phone sends JSON as the app's Envelope.encode() writes it.
+        fn phone_sends(&self, json: &str, now: u64) {
+            self.phone_mailbox().send(json.as_bytes(), now).unwrap();
+        }
+
+        fn question(&self, id: &str) -> Question {
+            question::load(&self.local.questions.join(format!("{id}.json")))
+                .unwrap()
+                .unwrap()
+        }
+
+        fn conversation(&self, id: &str) -> Conversation {
+            conversation::load(&self.local.conversations.join(format!("{id}.json")))
+                .unwrap()
+                .unwrap()
+        }
+
+        fn add_question(&self, id: &str, status: Status) {
+            let mut q = Question {
+                id: id.into(),
+                title: format!("Question {id}"),
+                body: "Keep the lock?".into(),
+                asked_by: "bot".into(),
+                options: ["Keep", "Split"]
+                    .iter()
+                    .map(|l| Choice {
+                        label: l.to_string(),
+                        ..Choice::default()
+                    })
+                    .collect(),
+                text: TextAnswer::Optional,
+                status,
+                created_at: "2027-01-15T08:00:00Z".into(),
+                ..Question::default()
+            };
+            question::save(&self.local.questions.join(format!("{id}.json")), &mut q).unwrap();
+        }
+
+        fn add_conversation(&self, id: &str, status: ConvStatus) {
+            let mut c = Conversation {
+                id: id.into(),
+                title: format!("Task {id}"),
+                kind: ConvKind::Task,
+                status,
+                created_at: "2027-01-15T08:00:00Z".into(),
+                ..Conversation::default()
+            };
+            c.add(Author::User, "", "Please do it");
+            c.add(Author::Agent, "bot", "Done.");
+            conversation::save(&self.local.conversations.join(format!("{id}.json")), &mut c)
+                .unwrap();
+        }
+    }
+
+    impl Drop for World {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn keys_of(messages: &[serde_json::Value]) -> Vec<String> {
+        messages
+            .iter()
+            .map(|m| match m["type"].as_str().unwrap() {
+                "question" => format!("question:{}", m["question"]["id"].as_str().unwrap()),
+                "conversation" => {
+                    format!("conversation:{}", m["conversation"]["id"].as_str().unwrap())
+                }
+                other => other.to_string(),
+            })
+            .collect()
+    }
+
+    /// The message about `key` among those received (several sent in the
+    /// same second arrive in any order).
+    fn find<'a>(messages: &'a [serde_json::Value], key: &str) -> &'a serde_json::Value {
+        let keys = keys_of(messages);
+        let i = keys
+            .iter()
+            .position(|k| k == key)
+            .unwrap_or_else(|| panic!("no {key} in {keys:?}"));
+        &messages[i]
+    }
+
+    #[test]
+    fn messages_for_the_phone_are_envelopes() {
+        assert_eq!(
+            String::from_utf8(text_message("hi \"there\"")).unwrap(),
+            r#"{"v":1,"type":"text","body":"hi \"there\""}"#
+        );
+        let q = Question {
+            id: "q9".into(),
+            title: "Test".into(),
+            ..Question::default()
+        };
+        let v: serde_json::Value = serde_json::from_slice(&question_message(&q)).unwrap();
+        assert_eq!(v["v"], 1);
+        assert_eq!(v["type"], "question");
+        // The question exactly as the app stores it.
+        assert_eq!(v["question"], serde_json::to_value(&q).unwrap());
+        assert_eq!(v["question"]["status"], "pending");
+        assert_eq!(v["question"]["text"], "optional");
+        let c = Conversation {
+            id: "t3".into(),
+            ..Conversation::default()
+        };
+        let v: serde_json::Value = serde_json::from_slice(&conversation_message(&c)).unwrap();
+        assert_eq!(v["type"], "conversation");
+        assert_eq!(v["conversation"]["kind"], "question");
+        assert_eq!(v.as_object().unwrap().len(), 3);
+    }
+
+    /// The phone's messages as its Envelope.encode() writes them
+    /// (kotlinx.serialization: encodeDefaults, no explicit nulls, fields in
+    /// declaration order).
+    #[test]
+    fn the_phones_messages_parse() {
+        let parse = |s: &str| Action::parse(s.as_bytes());
+        assert_eq!(
+            parse(
+                r#"{"v":1,"type":"answer","question_id":"q9","status":"answered","choices":["Yes, it works"],"text":""}"#
+            ),
+            Ok(Action::Answer {
+                question: "q9".into(),
+                status: Status::Answered,
+                choices: vec!["Yes, it works".into()],
+                text: String::new(),
+            })
+        );
+        assert_eq!(
+            parse(
+                r#"{"v":1,"type":"answer","question_id":"q3","status":"declined","choices":[],"text":"you decide"}"#
+            ),
+            Ok(Action::Answer {
+                question: "q3".into(),
+                status: Status::Declined,
+                choices: vec![],
+                text: "you decide".into(),
+            })
+        );
+        assert_eq!(
+            parse(r#"{"v":1,"type":"reply","body":"And the tests?","conversation_id":"t35"}"#),
+            Ok(Action::Reply {
+                conversation: "t35".into(),
+                body: "And the tests?".into(),
+            })
+        );
+        assert_eq!(
+            parse(r#"{"v":1,"type":"dismiss","conversation_id":"t35"}"#),
+            Ok(Action::Dismiss {
+                conversation: "t35".into()
+            })
+        );
+        assert_eq!(
+            parse(r#"{"v":1,"type":"text","body":"Look at the CI"}"#),
+            Ok(Action::Note {
+                body: "Look at the CI".into()
+            })
+        );
+        // The phone app's own vectors (EnvelopeTest.phone_messages_encode_as_documented).
+        assert_eq!(
+            parse(
+                r#"{"v":1,"type":"answer","question_id":"q3","status":"answered","choices":["SQLite"],"text":"because"}"#
+            ),
+            Ok(Action::Answer {
+                question: "q3".into(),
+                status: Status::Answered,
+                choices: vec!["SQLite".into()],
+                text: "because".into(),
+            })
+        );
+        assert_eq!(
+            parse(r#"{"v":1,"type":"reply","body":"and tests?","conversation_id":"t2"}"#),
+            Ok(Action::Reply {
+                conversation: "t2".into(),
+                body: "and tests?".into(),
+            })
+        );
+        assert_eq!(
+            parse(r#"{"v":1,"type":"dismiss","conversation_id":"t2"}"#),
+            Ok(Action::Dismiss {
+                conversation: "t2".into()
+            })
+        );
+        assert_eq!(
+            parse(r#"{"v":1,"type":"text","body":"hi"}"#),
+            Ok(Action::Note { body: "hi".into() })
+        );
+        // Like the phone: what is not an envelope is a text.
+        assert_eq!(
+            parse("plain words"),
+            Ok(Action::Note {
+                body: "plain words".into()
+            })
+        );
+        // Envelopes that make no sense here.
+        assert!(parse(r#"{"v":1,"type":"answer","question_id":"q1","status":"pending"}"#).is_err());
+        assert!(parse(r#"{"v":1,"type":"reply","conversation_id":"t1"}"#).is_err());
+        assert!(parse(r#"{"v":1,"type":"dismiss"}"#).is_err());
+        assert!(parse(r#"{"v":2,"type":"teleport"}"#).is_err());
+    }
+
+    #[test]
+    fn open_items_go_to_the_phone_and_its_actions_come_back() {
+        let w = World::new("roundtrip");
+        w.add_question("q1", Status::Answered); // history: not sent
+        w.add_question("q2", Status::Pending);
+        w.add_conversation("t1", ConvStatus::Dismissed); // history: not sent
+        w.add_conversation("t2", ConvStatus::Open);
+
+        // The phone has not published a key yet: the desktop publishes its
+        // own, then cannot send, and says so.
+        let r = w.sync(T);
+        assert!(r.published_key);
+        assert!(
+            r.error.as_deref().unwrap().contains("open the app"),
+            "{r:?}"
+        );
+        assert!(r.sent.is_empty());
+
+        w.phone_mailbox().publish_cert().unwrap();
+        let r = w.sync(T + 1);
+        assert_eq!(r.error, None);
+        assert!(!r.published_key);
+        assert_eq!(r.sent, vec!["question:q2", "conversation:t2"]);
+        let got = w.phone_receives(T + 2);
+        assert_eq!(got.len(), 2);
+        let q2 = find(&got, "question:q2");
+        assert_eq!(q2["question"]["options"][1]["label"], "Split");
+        let t2 = find(&got, "conversation:t2");
+        assert_eq!(t2["conversation"]["messages"][1]["name"], "bot");
+
+        // Nothing changed: nothing sent.
+        let r = w.sync(T + 3);
+        assert_eq!(
+            r,
+            PeerReport {
+                name: "Phone".into(),
+                fingerprint: w.peer.fingerprint.clone(),
+                ..PeerReport::default()
+            }
+        );
+        assert_eq!(r.summary(), "up to date");
+
+        // The user answers q2, asks further in t2 and sends a note.
+        w.phone_sends(
+            r#"{"v":1,"type":"answer","question_id":"q2","status":"answered","choices":["Split"],"text":" because "}"#,
+            T + 4,
+        );
+        w.phone_sends(
+            r#"{"v":1,"type":"reply","body":"Also the docs","conversation_id":"t2"}"#,
+            T + 5,
+        );
+        w.phone_sends(
+            r#"{"v":1,"type":"text","body":"Check the CI\nand report"}"#,
+            T + 6,
+        );
+        let r = w.sync(T + 10);
+        assert_eq!(r.error, None, "{r:?}");
+        assert_eq!(
+            r.applied,
+            vec!["q2 answered: Split", "replied in t2", "note: started t3"]
+        );
+        let q = w.question("q2");
+        assert_eq!(q.status, Status::Answered);
+        let a = q.answer.unwrap();
+        assert_eq!(
+            (a.choices, a.text.as_str()),
+            (vec!["Split".to_string()], "because")
+        );
+        let t2 = w.conversation("t2");
+        let last = t2.last().unwrap();
+        assert_eq!(
+            (last.from, last.body.as_str()),
+            (Author::User, "Also the docs")
+        );
+        assert!(t2.waiting_for_agent());
+        let t3 = w.conversation("t3");
+        assert_eq!(
+            (t3.kind, t3.title.as_str()),
+            (ConvKind::Question, "Check the CI")
+        );
+        assert!(t3.waiting_for_agent() && t3.to.is_empty());
+
+        // The phone gets the answered question (no longer open, but it had
+        // it), the conversation with the reply, and the new one.
+        assert_eq!(
+            r.sent,
+            vec!["question:q2", "conversation:t2", "conversation:t3"]
+        );
+        let got = w.phone_receives(T + 11);
+        let q2 = find(&got, "question:q2");
+        assert_eq!(q2["question"]["status"], "answered");
+        assert_eq!(q2["question"]["answer"]["choices"][0], "Split");
+
+        // Answering again, or what does not fit, is refused, and the phone
+        // is told why.
+        w.add_question("q4", Status::Pending);
+        w.phone_sends(r#"{"v":1,"type":"answer","question_id":"q2","status":"declined","choices":[],"text":""}"#, T + 12);
+        w.phone_sends(r#"{"v":1,"type":"answer","question_id":"q4","status":"answered","choices":["Maybe"],"text":""}"#, T + 13);
+        w.phone_sends(r#"{"v":1,"type":"answer","question_id":"q99","status":"answered","choices":[],"text":"x"}"#, T + 14);
+        w.phone_sends(
+            r#"{"v":1,"type":"reply","body":"hello?","conversation_id":"t1"}"#,
+            T + 15,
+        );
+        let r = w.sync(T + 20);
+        assert_eq!(r.applied, Vec::<String>::new());
+        assert_eq!(r.refused.len(), 4, "{r:?}");
+        assert!(r.refused[0].contains("q2 is already answered"), "{r:?}");
+        assert!(
+            r.refused[1].contains("\"Maybe\" is not one of the options"),
+            "{r:?}"
+        );
+        assert!(r.refused[2].contains("no question q99"), "{r:?}");
+        assert!(r.refused[3].contains("t1 was dismissed") && r.refused[3].contains("hello?"));
+        assert_eq!(w.question("q2").answer.unwrap().choices, vec!["Split"]);
+        assert_eq!(w.question("q4").status, Status::Pending);
+        assert_eq!(w.conversation("t1").messages.len(), 2);
+        let got = w.phone_receives(T + 21);
+        let notes: Vec<&str> = got
+            .iter()
+            .filter(|m| m["type"] == "text")
+            .map(|m| m["body"].as_str().unwrap())
+            .collect();
+        assert_eq!(notes.len(), 4);
+        assert!(
+            notes
+                .iter()
+                .any(|n| *n == "Not done on the desktop: q2 is already answered."),
+            "{notes:?}"
+        );
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.ends_with("\"Maybe\" is not one of the options.")),
+            "{notes:?}"
+        );
+        assert_eq!(find(&got, "question:q4")["question"]["status"], "pending");
+        assert_eq!(got.len(), 5);
+
+        // Dismissing on the phone closes it here; its final state goes out
+        // once.
+        w.phone_sends(r#"{"v":1,"type":"dismiss","conversation_id":"t2"}"#, T + 22);
+        let r = w.sync(T + 25);
+        assert_eq!(r.applied, vec!["dismissed t2"]);
+        assert_eq!(r.sent, vec!["conversation:t2"]);
+        assert_eq!(w.conversation("t2").status, ConvStatus::Dismissed);
+        assert_eq!(
+            w.phone_receives(T + 26)[0]["conversation"]["status"],
+            "dismissed"
+        );
+        assert!(w.sync(T + 30).sent.is_empty());
+    }
+
+    #[test]
+    fn the_desktops_key_is_published_when_it_rotates() {
+        let w = World::new("rotate");
+        w.phone_mailbox().publish_cert().unwrap();
+        let first = w.sync(T);
+        assert!(first.published_key);
+        let cert = |now| w.phone_mailbox().peer_key(now).unwrap().0;
+        let k1 = cert(T);
+        assert!(!w.sync(T + 3600).published_key);
+
+        // A day later it is published again, unchanged.
+        assert!(w.sync(T + REPUBLISH_AFTER).published_key);
+        assert_eq!(cert(T + REPUBLISH_AFTER), k1);
+
+        // After a week the key rotates; the phone sees the new one, and
+        // messages it sealed to the old one still open.
+        let later = T + sealed::ROTATE_AFTER;
+        w.add_question("q1", Status::Pending);
+        w.phone_sends(
+            r#"{"v":1,"type":"text","body":"sealed to the old key"}"#,
+            later - 10,
+        );
+        let r = w.sync(later);
+        assert!(r.published_key);
+        assert_eq!(r.applied, vec!["note: started t1"]);
+        let k2 = cert(later);
+        assert_ne!(k2.key_id(), k1.key_id());
+        assert_eq!(&k2, w.desktop_keys(later).current());
+        // The phone can seal to it.
+        w.phone_sends(
+            r#"{"v":1,"type":"dismiss","conversation_id":"t1"}"#,
+            later + 1,
+        );
+        assert_eq!(w.sync(later + 2).applied, vec!["dismissed t1"]);
+    }
+
+    #[test]
+    fn a_new_version_waits_for_the_next_second() {
+        let w = World::new("second");
+        w.phone_mailbox().publish_cert().unwrap();
+        w.add_question("q1", Status::Pending);
+        assert_eq!(w.sync(T).sent, vec!["question:q1"]);
+        question::update(&w.local.questions.join("q1.json"), |q| {
+            q.title = "Changed".into();
+            Ok(())
+        })
+        .unwrap();
+        let r = w.sync(T);
+        assert!(r.sent.is_empty());
+        assert_eq!(r.deferred, vec!["question:q1"]);
+        assert_eq!(w.sync(T + 1).sent, vec!["question:q1"]);
+        let got = w.phone_receives(T + 2);
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[1]["question"]["title"], "Changed");
+    }
+
+    #[test]
+    fn one_sync_at_a_time() {
+        let w = World::new("lock");
+        w.phone_mailbox().publish_cert().unwrap();
+        w.add_question("q1", Status::Pending);
+        let id = short_id(w.phone.public());
+        fs::create_dir_all(&w.local.state).unwrap();
+        let held = TryLock::new(&w.local.file("sync", &id, "lock"))
+            .unwrap()
+            .unwrap();
+        let r = w.sync(T);
+        assert_eq!(r.error.as_deref(), Some("another phone sync is running"));
+        assert!(r.sent.is_empty());
+        drop(held);
+        assert_eq!(w.sync(T + 1).sent, vec!["question:q1"]);
+    }
+
+    /// The desktop's steps of a live run with the phone app's own code,
+    /// through a folder both use as the bucket (the phone's DirBlobStore):
+    ///
+    /// ```text
+    /// GHV_INTEROP_STEP=<step> GHV_INTEROP_STORE=<folder> GHV_INTEROP_WORK=<folder> \
+    ///     cargo test --lib phone_sync::tests::interop_step -- --ignored --nocapture
+    /// ```
+    /// Steps: `desktop-offer` (the pairing code in `<work>/offer.uri`, as the
+    /// phone's InteropStepTest reads it), `desktop-accept` (trust the phone
+    /// that answered), `desktop-ask` (a pending question q1 and an open task
+    /// t1), `desktop-sync` (one pass; fails on errors or rejected objects),
+    /// `desktop-show` (the questions and conversations).
+    #[test]
+    #[ignore]
+    fn interop_step() {
+        let var = |n: &str| std::env::var(n).unwrap_or_else(|_| panic!("set {n}"));
+        let (step, store, work) = (
+            var("GHV_INTEROP_STEP"),
+            PathBuf::from(var("GHV_INTEROP_STORE")),
+            PathBuf::from(var("GHV_INTEROP_WORK")),
+        );
+        let local = Local {
+            questions: work.join("desktop/questions"),
+            conversations: work.join("desktop/conversations"),
+            state: work.join("desktop/instance"),
+        };
+        let me = InstanceKey::load_or_create_in(&local.state).unwrap();
+        let peers_path = local.state.join("peers.json");
+        let bucket = DirStore::new(&store);
+        match step.as_str() {
+            "desktop-offer" => {
+                let config = S3Config {
+                    endpoint: "https://s3.eu-north-1.amazonaws.com".into(),
+                    region: "eu-north-1".into(),
+                    bucket: "my-bucket".into(),
+                    path_style: false,
+                    access_key: "unused".into(),
+                    secret_key: "unused".into(),
+                };
+                let offer = pairing::PairingOffer::new(&config, &me, None).unwrap();
+                pairing::publish_offer(&bucket, &offer, &me).unwrap();
+                fs::write(work.join("offer.uri"), offer.to_uri()).unwrap();
+                println!("desktop {}", me.public().fingerprint());
+            }
+            "desktop-accept" => {
+                let uri = fs::read_to_string(work.join("offer.uri")).unwrap();
+                let offer = pairing::PairingOffer::from_uri(uri.trim()).unwrap();
+                let found = pairing::find_requests(&bucket, &offer).unwrap();
+                assert_eq!(found.len(), 1, "pairing requests");
+                let peer =
+                    pairing::accept(&bucket, &offer, &found[0], "Phone", &peers_path).unwrap();
+                println!("accepted phone {}", peer.fingerprint);
+            }
+            "desktop-ask" => {
+                let mut q = Question {
+                    id: "q1".into(),
+                    title: "Test question: can you answer this from the app?".into(),
+                    body: "Pick one.".into(),
+                    asked_by: "claude".into(),
+                    options: ["Yes, it works", "It showed up, but something was off"]
+                        .iter()
+                        .map(|l| Choice {
+                            label: l.to_string(),
+                            ..Choice::default()
+                        })
+                        .collect(),
+                    task: Some("t1".into()),
+                    created_at: crate::agent::now_utc(),
+                    ..Question::default()
+                };
+                question::save(&local.questions.join("q1.json"), &mut q).unwrap();
+                let mut c = Conversation {
+                    id: "t1".into(),
+                    title: "Build the phone sync".into(),
+                    kind: ConvKind::Task,
+                    created_at: crate::agent::now_utc(),
+                    ..Conversation::default()
+                };
+                c.add_with_files("Please build it", &["/home/u/shot.png".to_string()]);
+                c.add(Author::Agent, "claude", "Working on it.");
+                conversation::save(&local.conversations.join("t1.json"), &mut c).unwrap();
+                println!("asked q1, opened t1");
+            }
+            "desktop-sync" => {
+                let now = sealed::now();
+                let keys =
+                    ReceivingKeys::load_or_rotate_in(&local.state.join("kem"), &me, now).unwrap();
+                let peers = pairing::load_peers(&peers_path).unwrap();
+                let r = sync_peer(&bucket, &peers[0], &me, &keys, &local, now);
+                println!("{}", serde_json::to_string(&r).unwrap());
+                assert!(r.error.is_none() && r.rejected.is_empty(), "{r:?}");
+            }
+            "desktop-show" => {
+                for (_, q) in question::list_in(&local.questions) {
+                    let a = q.answer.map(|a| (a.choices, a.text));
+                    println!("{} {} {a:?}", q.id, q.status.name());
+                }
+                for (_, c) in conversation::list_in(&local.conversations) {
+                    let last = c.last().map(|m| (m.from, m.body.clone()));
+                    let n = c.messages.len();
+                    println!(
+                        "{} {:?} {:?} {n} messages, last {last:?}",
+                        c.id, c.kind, c.status
+                    );
+                }
+            }
+            other => panic!("unknown step {other}"),
+        }
+    }
+
+    #[test]
+    fn a_failing_action_stays_in_the_bucket() {
+        let w = World::new("retry");
+        w.phone_mailbox().publish_cert().unwrap();
+        w.add_question("q1", Status::Pending);
+        assert!(w.sync(T).error.is_none());
+        // The question is locked by someone else for longer than an
+        // update waits: the answer is not lost, it is applied next time.
+        let lock = w.local.questions.join("q1.lock");
+        fs::write(&lock, "").unwrap();
+        w.phone_sends(r#"{"v":1,"type":"answer","question_id":"q1","status":"answered","choices":["Keep"],"text":""}"#, T + 1);
+        w.phone_sends(r#"{"v":1,"type":"text","body":"before the lock"}"#, T);
+        let r = w.sync(T + 2);
+        assert!(r.error.as_deref().unwrap().contains("locked"), "{r:?}");
+        assert_eq!(w.question("q1").status, Status::Pending);
+        // What was applied before the failure still reached the phone.
+        assert_eq!(r.applied, vec!["note: started t1"]);
+        assert_eq!(r.sent, vec!["conversation:t1"]);
+        fs::remove_file(&lock).unwrap();
+        let r = w.sync(T + 3);
+        assert_eq!(r.applied, vec!["q1 answered: Keep"]);
+        assert_eq!(w.question("q1").status, Status::Answered);
+    }
+}

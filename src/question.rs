@@ -225,12 +225,18 @@ pub fn questions_dir() -> Option<PathBuf> {
 }
 
 pub fn question_path(id: &str) -> Result<PathBuf> {
+    question_path_in(
+        &questions_dir().context("no data directory for questions")?,
+        id,
+    )
+}
+
+/// The file of question `id` in `dir`; fails unless `id` is a question id.
+pub fn question_path_in(dir: &Path, id: &str) -> Result<PathBuf> {
     if !id.starts_with('q') || id.len() < 2 || !id[1..].chars().all(|c| c.is_ascii_digit()) {
         bail!("{id:?} is not a question id (q1, q2, …)");
     }
-    Ok(questions_dir()
-        .context("no data directory for questions")?
-        .join(format!("{id}.json")))
+    Ok(dir.join(format!("{id}.json")))
 }
 
 pub fn load(path: &Path) -> Result<Option<Question>> {
@@ -280,7 +286,8 @@ pub fn list() -> Vec<(PathBuf, Question)> {
     questions_dir().map(|d| list_in(&d)).unwrap_or_default()
 }
 
-fn list_in(dir: &Path) -> Vec<(PathBuf, Question)> {
+/// Every question in `dir`, oldest first.
+pub fn list_in(dir: &Path) -> Vec<(PathBuf, Question)> {
     let mut out: Vec<(PathBuf, Question)> = std::fs::read_dir(dir)
         .into_iter()
         .flatten()

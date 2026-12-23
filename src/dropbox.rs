@@ -43,6 +43,21 @@ pub trait BlobStore {
     fn delete(&self, key: &str) -> Result<()>;
 }
 
+impl<T: BlobStore> BlobStore for &T {
+    fn put(&self, key: &str, data: &[u8]) -> Result<()> {
+        (*self).put(key, data)
+    }
+    fn get(&self, key: &str) -> Result<Option<Vec<u8>>> {
+        (*self).get(key)
+    }
+    fn list(&self, prefix: &str) -> Result<Vec<String>> {
+        (*self).list(prefix)
+    }
+    fn delete(&self, key: &str) -> Result<()> {
+        (*self).delete(key)
+    }
+}
+
 /// A folder as a blob store; keys are relative paths.
 pub struct DirStore {
     root: PathBuf,
@@ -504,7 +519,19 @@ impl<'a, S: BlobStore> Mailbox<'a, S> {
     /// Seal `plaintext` for the peer and drop it in its inbox.
     pub fn send(&self, plaintext: &[u8], now: u64) -> Result<()> {
         let (cert, key) = self.peer_key(now)?;
-        let message = sealed::seal(self.me, &cert, &key, plaintext, now)?;
+        self.send_to(&cert, &key, plaintext, now)
+    }
+
+    /// Like [`Mailbox::send`], to a receiving key already fetched with
+    /// [`Mailbox::peer_key`] (for sending several messages at once).
+    pub fn send_to(
+        &self,
+        cert: &KemCert,
+        key: &x_wing::EncapsulationKey,
+        plaintext: &[u8],
+        now: u64,
+    ) -> Result<()> {
+        let message = sealed::seal(self.me, cert, key, plaintext, now)?;
         let mut name = [0u8; 16];
         getrandom::fill(&mut name).context("no randomness for an object name")?;
         let object = format!("{}{}.bin", self.inbox_of(&self.peer), hex(&name));
@@ -514,28 +541,54 @@ impl<'a, S: BlobStore> Mailbox<'a, S> {
     /// Take every message waiting for this side: verify, check for replays,
     /// delete it from the store, and return the good ones oldest first.
     pub fn receive(&self, now: u64) -> Result<Delivery> {
+        let mut messages = Vec::new();
+        let rejected = self.receive_each(now, |m| {
+            messages.push(m);
+            Ok(())
+        })?;
+        Ok(Delivery { messages, rejected })
+    }
+
+    /// Take every message waiting for this side, oldest first: verify it,
+    /// check for replays, hand it to `handle`, then remember its id and
+    /// delete it. A message is gone from the store only once `handle` has
+    /// dealt with it: when `handle` fails, that message and the later ones
+    /// stay for the next call, and the error is returned. Returns the
+    /// objects that did not verify or were replays (deleted), with why.
+    pub fn receive_each(
+        &self,
+        now: u64,
+        mut handle: impl FnMut(Received) -> Result<()>,
+    ) -> Result<Vec<String>> {
         let mut seen = SeenIds::load(&self.seen_path)?;
-        let mut delivery = Delivery::default();
+        let mut rejected = Vec::new();
+        let mut good = Vec::new();
         for object in self.store.list(&self.inbox_of(self.me.public()))? {
             let Some(bytes) = self.store.get(&object)? else {
                 continue; // deleted meanwhile
             };
             match sealed::open(self.keys, &self.peer, &bytes) {
-                Ok(opened) => match seen.accept(&opened.message_id, opened.sent_at, now) {
-                    Ok(()) => delivery.messages.push(Received {
-                        plaintext: opened.plaintext,
-                        sent_at: opened.sent_at,
-                    }),
-                    Err(why) => delivery.rejected.push(format!("{object}: {why}")),
-                },
-                Err(e) => delivery.rejected.push(format!("{object}: {e}")),
+                Ok(opened) => good.push((object, opened)),
+                Err(e) => {
+                    rejected.push(format!("{object}: {e}"));
+                    self.store.delete(&object)?;
+                }
+            }
+        }
+        good.sort_by_key(|(_, opened)| opened.sent_at);
+        for (object, opened) in good {
+            match seen.accept(&opened.message_id, opened.sent_at, now) {
+                Ok(()) => handle(Received {
+                    plaintext: opened.plaintext,
+                    sent_at: opened.sent_at,
+                })?,
+                Err(why) => rejected.push(format!("{object}: {why}")),
             }
             // Save before deleting: a crash then can't let a replay in.
             seen.save(&self.seen_path)?;
             self.store.delete(&object)?;
         }
-        delivery.messages.sort_by_key(|m| m.sent_at);
-        Ok(delivery)
+        Ok(rejected)
     }
 }
 
@@ -678,6 +731,41 @@ mod tests {
         assert!(seen.accept(&[2; 16], T - KEEP_FOR - 1, T).is_err());
         assert!(seen.accept(&[3; 16], T, T).is_ok());
         for dir in [&store, &desktop.dir, &phone.dir, &mallory.dir] {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn a_message_stays_until_it_is_handled() {
+        let store = scratch("h-store");
+        let desktop = side("h-desktop");
+        let phone = side("h-phone");
+        let d = mailbox(&desktop, &phone, &store);
+        let p = mailbox(&phone, &desktop, &store);
+        d.publish_cert().unwrap();
+        p.send(b"one", T).unwrap();
+        p.send(b"two", T + 1).unwrap();
+
+        // The handler fails on the second: the first is done, the second stays.
+        let mut got = Vec::new();
+        let err = d
+            .receive_each(T + 5, |m| {
+                if m.plaintext == b"two" {
+                    bail!("disk full");
+                }
+                got.push(m.plaintext);
+                Ok(())
+            })
+            .unwrap_err();
+        assert_eq!(err.to_string(), "disk full");
+        assert_eq!(got, vec![b"one".to_vec()]);
+        // Next time only the second comes, once, and is not taken as a replay.
+        let again = d.receive(T + 6).unwrap();
+        assert_eq!(again.messages.len(), 1);
+        assert_eq!(again.messages[0].plaintext, b"two");
+        assert!(again.rejected.is_empty(), "{:?}", again.rejected);
+        assert_eq!(d.receive(T + 7).unwrap(), Delivery::default());
+        for dir in [&store, &desktop.dir, &phone.dir] {
             let _ = fs::remove_dir_all(dir);
         }
     }

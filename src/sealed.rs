@@ -170,6 +170,14 @@ impl ReceivingKeys {
     /// for rotation (or there is none); delete those past [`KEEP_FOR`].
     pub fn load_or_rotate_in(dir: &Path, instance: &InstanceKey, now: u64) -> Result<Self> {
         create_dir_private(dir)?;
+        // The app and ghvisualize-agent may both find a rotation due: under
+        // the lock only one makes the new key, and the other loads it.
+        crate::agent::with_lock(&dir.join("rotate"), || {
+            Self::load_or_rotate_locked(dir, instance, now)
+        })
+    }
+
+    fn load_or_rotate_locked(dir: &Path, instance: &InstanceKey, now: u64) -> Result<Self> {
         let mut keys = Vec::new();
         for entry in fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
             let path = entry?.path();

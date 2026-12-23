@@ -315,6 +315,9 @@ fn run(raw: Vec<String>) -> Result<()> {
     if cmd == "instance-key" {
         return run_instance_key(rest, &args).map_err(with_hint);
     }
+    if cmd == "phone-sync" {
+        return run_phone_sync(rest, &args).map_err(with_hint);
+    }
     if ["ask", "answer", "questions", "withdraw"].contains(&cmd) {
         return questions::run(cmd, rest, &args).map_err(with_hint);
     }
@@ -363,6 +366,33 @@ fn run_instance_key(rest: &[String], args: &Args) -> Result<()> {
         println!("fingerprint: {fingerprint}");
         println!("public key:  {line}");
         println!("file:        {}", pub_path.display());
+    }
+    Ok(())
+}
+
+/// `phone-sync`: one sync with every paired phone.
+fn run_phone_sync(rest: &[String], args: &Args) -> Result<()> {
+    if let Some(x) = rest.first() {
+        usage!("unexpected argument {x:?}");
+    }
+    args.only(&["--json"])?;
+    let reports = ghvisualize::phone_sync::sync_all()?;
+    if args.flag("--json") {
+        println!("{}", serde_json::to_string_pretty(&reports)?);
+    } else if reports.is_empty() {
+        println!("No phone is paired (pair one in ghvisualize: Settings → Phone pairing…).");
+    }
+    let mut failed = 0;
+    for r in &reports {
+        if !args.flag("--json") {
+            println!("{}: {}", r.name, r.summary());
+        }
+        if r.error.is_some() {
+            failed += 1;
+        }
+    }
+    if failed > 0 {
+        bail!("{failed} of {} phone(s) did not sync", reports.len());
     }
     Ok(())
 }

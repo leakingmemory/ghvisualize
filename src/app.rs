@@ -17,7 +17,7 @@ use crate::conversation::ConvKind;
 use crate::diff_window::{DiffAction, DiffWindow, diff_key};
 use crate::instance_key;
 use crate::model::*;
-use crate::pairing_ui::PairingWindow;
+use crate::pairing_ui::{PairingWindow, PhoneSync};
 use crate::pr_dialog::{AuthorFilter, DialogAction, PrDialog};
 use crate::repo_browser::{BrowserAction, RepoBrowser};
 use crate::tasks::{TaskAction, TaskList};
@@ -85,6 +85,8 @@ pub struct App {
     /// Agents serving the inbox.
     agents: AgentsView,
     pairing: PairingWindow,
+    /// Keeps the paired phones up to date, in the background.
+    phone_sync: PhoneSync,
 }
 
 const RED: Color32 = Color32::from_rgb(220, 60, 60);
@@ -114,6 +116,7 @@ impl App {
             repo_browsers: Vec::new(),
             agents: AgentsView::default(),
             pairing: PairingWindow::default(),
+            phone_sync: PhoneSync::start(&cc.egui_ctx),
         };
         app.tasks.list_height = app.config.task_list_height;
         // This installation's identity, created on first start.
@@ -719,6 +722,17 @@ impl App {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 self.agents.indicator(ui);
                 ui.separator();
+                if let Some(why) = self.phone_sync.failure() {
+                    let text = RichText::new("phone sync failed").color(RED);
+                    if ui
+                        .link(text)
+                        .on_hover_text(format!("{why}\n\nClick for the phone settings."))
+                        .clicked()
+                    {
+                        self.pairing.open = true;
+                    }
+                    ui.separator();
+                }
                 let busy = self.in_flight.len() + self.resolving;
                 if busy > 0 || self.picker_open {
                     ui.label(format!("{busy} pending"));
@@ -1101,6 +1115,10 @@ impl eframe::App for App {
         let ctx = &ui.ctx().clone();
         self.handle_messages(ctx);
         self.handle_input(ctx);
+        if self.phone_sync.drain() {
+            // A phone answered or replied: show it at once.
+            self.tasks.rescan();
+        }
 
         if self.config.refresh_minutes > 0 {
             let interval = Duration::from_secs(self.config.refresh_minutes as u64 * 60);
@@ -1173,7 +1191,7 @@ impl eframe::App for App {
         });
 
         self.about.show(ctx);
-        self.pairing.show(ctx);
+        self.pairing.show(ctx, &mut self.phone_sync);
         self.show_pr_dialogs(ctx);
 
         // Highlight the window while folders are being dragged over it.

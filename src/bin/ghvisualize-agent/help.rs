@@ -70,6 +70,9 @@ Reviewing one pull request:
 This installation:
   instance-key  Print this ghvisualize's public instance key and
             fingerprint (created on first use), for other apps to pin.
+  phone-sync  Sync with the paired phones now: send them the open
+            questions and conversations, apply their answers and replies.
+            The ghvisualize app does this every 20 seconds while it runs.
 
 <PR> is the pull request number (\"123\" or \"#123\").
 
@@ -258,6 +261,56 @@ The ghvisualize window shows the fingerprint under Help → About.
 
 Example:
   ghvisualize-agent instance-key --json
+";
+
+pub const PHONE_SYNC: &str = "\
+ghvisualize-agent phone-sync: sync with the paired phones now
+
+Usage:
+  ghvisualize-agent phone-sync [--json]
+
+Phones are paired in the ghvisualize app (Settings → Phone pairing…),
+through an S3-compatible bucket. Everything in the bucket is encrypted to
+the phone and signed by this installation. One sync, for each paired phone:
+
+  1. Publishes this installation's receiving key when it has rotated (weekly),
+     and daily anyway, so the phone can always encrypt to a current key.
+  2. Takes the phone's messages and applies them, as the app's dialogs would:
+     an answer to a question (or declining it), a reply in a conversation,
+     dismissing a conversation, or a note, which becomes a new question for
+     the agents (a conversation, as if asked with Agent → Ask an agent…).
+     What cannot be applied (the question was answered meanwhile, the
+     answer does not fit its options) is sent back to the phone as a note
+     saying why.
+  3. Sends every pending question and open conversation that changed since
+     it was last sent, and the final state of those the phone has that are
+     no longer open (answered, declined, withdrawn, dismissed).
+
+The ghvisualize app does the same every 20 seconds while it runs, so this
+command is for when the app is not running, or to sync at once. Two syncs
+never run at the same time: one that finds another running skips that
+phone and says so.
+
+Prints one line per phone: what it applied and sent, or why it failed.
+Says so when no phone is paired.
+
+Options:
+  --json    Print a list with, for each phone: name, fingerprint,
+            published_key (true/false), applied, refused, rejected (objects
+            that did not verify; deleted), sent (\"question:q3\",
+            \"conversation:t2\" or \"note\"), deferred (changed again within the
+            same second; sent next time) and error (absent when it worked).
+
+Exit status: 0 when every phone synced, 1 when one failed.
+
+Files, in ghvisualize's data directory (GHVISUALIZE_INSTANCE_DIR overrides
+it): instance/peers.json (the paired phones), instance/s3.json (the
+bucket; never print it, it holds the secret key), instance/sync-<id>.json
+(what was sent to each phone) and instance/seen-<id>.json (the ids of its
+messages already taken, against replays).
+
+Example:
+  ghvisualize-agent phone-sync
 ";
 
 pub const AGENTS: &str = "\
@@ -836,6 +889,7 @@ pub fn command(name: &str) -> Option<&'static str> {
         "take" => TAKE,
         "agents" => AGENTS,
         "instance-key" => INSTANCE_KEY,
+        "phone-sync" => PHONE_SYNC,
         "release" => RELEASE,
         "done" => DONE,
         "ask" => ASK,
@@ -855,7 +909,7 @@ pub fn command(name: &str) -> Option<&'static str> {
     })
 }
 
-pub const COMMANDS: [&str; 21] = [
+pub const COMMANDS: [&str; 22] = [
     "inbox",
     "take",
     "read",
@@ -864,6 +918,7 @@ pub const COMMANDS: [&str; 21] = [
     "release",
     "agents",
     "instance-key",
+    "phone-sync",
     "ask",
     "answer",
     "questions",
