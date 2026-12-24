@@ -282,12 +282,15 @@ fn read(id: &str, json: bool) -> Result<()> {
         return Err(missing(id));
     }
     // The user sees that an agent has read the message.
-    let c = conversation::update(&path, |c| {
+    let c = match conversation::update(&path, |c| {
         if c.status == ConvStatus::Open {
             c.mark_seen();
         }
         Ok(c.clone())
-    })?;
+    }) {
+        Ok(c) => c,
+        Err(e) => return refused(id, e),
+    };
     if json {
         println!("{}", serde_json::to_string_pretty(&c)?);
     } else {

@@ -129,6 +129,7 @@ impl TaskList {
         self.tasks.is_empty()
             && self.questions.open.is_empty()
             && self.conversations.open.is_empty()
+            && self.conversations.drafts.is_empty()
             && self.conversations.error.is_none()
             && self.error.is_none()
             && self.questions.error.is_none()
@@ -317,20 +318,27 @@ impl TaskList {
             let plural = |n: usize, one: &str, many: &str| {
                 format!("{n} {}", if n == 1 { one } else { many })
             };
-            let title = RichText::new(format!(
+            let mut title = format!(
                 "{arrow} Tasks: {}, {}, {}",
                 plural(na, "reply", "replies"),
                 plural(nq, "question", "questions"),
                 plural(nr, "review", "reviews")
-            ))
-            .strong()
-            .color(TEAL);
+            );
+            let drafts = self.conversations.drafts.len();
+            if drafts > 0 {
+                title.push_str(&format!(
+                    " ({})",
+                    plural(drafts, "unsent draft", "unsent drafts")
+                ));
+            }
+            let title = RichText::new(title).strong().color(TEAL);
             if ui
                 .add(egui::Label::new(title).sense(egui::Sense::click()))
                 .on_hover_text(
                     "Questions agents asked with ghvisualize-agent ask, and reviews they \
                      prepared that wait for your decision. Nothing is posted until you \
-                     submit it.\n\nDrag the bottom edge of the panel to make the list \
+                     submit it. Your own unsent drafts for agents are at the end of \
+                     the list.\n\nDrag the bottom edge of the panel to make the list \
                      taller or shorter; double-click the edge for the default height.",
                 )
                 .clicked()
@@ -465,6 +473,8 @@ impl TaskList {
                         }
                     });
                 }
+                // Last: nobody waits for these.
+                conversations.draft_rows(ui);
             });
         let taken = ui.min_rect().bottom() - list_top;
         let mut rect = list.inner_rect;
@@ -587,5 +597,54 @@ mod layout_tests {
         // The same layout every frame, and nothing left to repaint.
         assert!(tops.windows(2).all(|w| w[0] == w[1]), "{tops:?}");
         assert!(idle);
+    }
+
+    /// A draft alone shows the panel, counted apart from what waits for
+    /// the user.
+    #[test]
+    fn panel_shows_unsent_drafts() {
+        use crate::conversation::{self, ConvKind, ConvStatus, Conversation};
+        let dir = std::env::temp_dir().join(format!("ghvisualize-panel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut c =
+            Conversation::compose(ConvKind::Task, "", "", None, "Clean up later", &[]).unwrap();
+        c.status = ConvStatus::Draft;
+        conversation::add_new(&dir, c).unwrap();
+        let mut tasks = TaskList::new();
+        tasks.conversations = ConversationTasks::in_dir(dir.clone());
+        assert!(tasks.is_empty());
+        assert!(!tasks.conversations.scan(), "nothing new for the user");
+        assert!(!tasks.is_empty());
+
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut last = None;
+        for frame in 0..4 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1200.0, 800.0),
+                )),
+                time: Some(frame as f64),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                tasks.panel(ui, &[]);
+            });
+            out.textures_delta.clear();
+            last = Some(out);
+        }
+        let out = last.unwrap();
+        for text in [
+            "Tasks: 0 replies, 0 questions, 0 reviews (1 unsent draft)",
+            "DRAFT",
+            "Clean up later",
+        ] {
+            assert!(
+                crate::copy_ui::testing::find(&out, text).is_some(),
+                "{text}"
+            );
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
 use ghvisualize::backend;
+use ghvisualize::conversation::{self, ConvStatus, Refusal};
 use ghvisualize::model::parse_utc_timestamp;
 use ghvisualize::question::{self, Choice, FileRef, Question, QuestionContext, Status, TextAnswer};
 
@@ -195,12 +196,15 @@ fn ask(args: &Args) -> Result<()> {
     let task = match args.get("--task").map(str::trim) {
         None => None,
         Some(t) => {
-            let path = ghvisualize::conversation::conversation_path(t)
-                .map_err(|e| usage(format!("--task: {e:#}")))?;
+            let path =
+                conversation::conversation_path(t).map_err(|e| usage(format!("--task: {e:#}")))?;
             if !path.exists() {
                 return Err(usage(format!(
                     "--task: there is no conversation {t} (`ghvisualize-agent inbox --all` lists them)"
                 )));
+            }
+            if matches!(conversation::load(&path), Ok(Some(c)) if c.status == ConvStatus::Draft) {
+                return Err(usage(format!("--task: {t}: {}", Refusal::Draft)));
             }
             Some(t.to_string())
         }

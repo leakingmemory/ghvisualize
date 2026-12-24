@@ -3,13 +3,15 @@
 
 //! Conversations with agents in the main window: asking a question or giving
 //! a task (Agent → Ask an agent…), progress and replies or reports as tasks,
-//! and the conversation view where the user follows up or dismisses it.
+//! the conversation view where the user follows up or dismisses it, and
+//! drafts the user sends later.
 
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::SystemTime;
 
+use anyhow::Context as _;
 use eframe::egui::{self, Color32, RichText};
 
 use crate::conversation::{self, Author, ConvKind, ConvStatus, Conversation, Report};
@@ -20,12 +22,15 @@ use crate::question::{FileRef, Question, QuestionContext};
 const RED: Color32 = Color32::from_rgb(220, 60, 60);
 const BLUE: Color32 = Color32::from_rgb(90, 140, 220);
 const GREEN: Color32 = Color32::from_rgb(60, 170, 80);
+const ORANGE: Color32 = Color32::from_rgb(230, 140, 40);
 
 pub enum ConversationAction {
     OpenPr(RepoEntry, u64),
 }
 
 struct Compose {
+    /// The draft being edited (its file and id); None for a new message.
+    draft: Option<(PathBuf, String)>,
     kind: ConvKind,
     title: String,
     to: String,
@@ -109,9 +114,32 @@ fn attachments_ui(ui: &mut egui::Ui, files: &mut Vec<String>, picking: bool) -> 
         .clicked()
 }
 
+/// The button that sends a message to the agents.
+fn send_label(kind: ConvKind) -> &'static str {
+    match kind {
+        ConvKind::Question => "Send",
+        ConvKind::Task => "Give task",
+    }
+}
+
+fn kind_icon(kind: ConvKind) -> &'static str {
+    match kind {
+        ConvKind::Question => "💬",
+        ConvKind::Task => "🛠",
+    }
+}
+
 /// An attached file as shown in the dialogs.
 fn attachment(path: &str) -> RichText {
     RichText::new(format!("📎 {path}")).monospace()
+}
+
+/// Files and lines as the dialog's text field has them.
+fn join_refs(refs: &[FileRef]) -> String {
+    refs.iter()
+        .map(FileRef::display)
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// Add picked files, as full paths, skipping ones already attached.
@@ -129,8 +157,14 @@ fn add_files(files: &mut Vec<String>, picked: Vec<PathBuf>) {
 
 #[derive(Default)]
 pub struct ConversationTasks {
+    /// Where the conversations are; None for the usual directory.
+    dir: Option<PathBuf>,
     /// Open conversations, oldest first.
     pub open: Vec<(PathBuf, Conversation)>,
+    /// Drafts, oldest first: only the user sees them until they send them.
+    pub drafts: Vec<(PathBuf, Conversation)>,
+    /// The draft whose deletion waits for confirmation.
+    confirm_delete: Option<PathBuf>,
     /// Agent replies already seen, as (id, message count).
     known_replies: HashSet<(String, usize)>,
     scanned_once: bool,
@@ -147,7 +181,21 @@ fn now() -> i64 {
         .unwrap_or(0)
 }
 
+/// [`ConversationTasks::dir`], or the usual directory.
+fn or_usual_dir(dir: &Option<PathBuf>) -> Option<PathBuf> {
+    dir.clone().or_else(conversation::conversations_dir)
+}
+
 impl ConversationTasks {
+    /// With the conversations in `dir`.
+    #[cfg(test)]
+    pub fn in_dir(dir: PathBuf) -> Self {
+        Self {
+            dir: Some(dir),
+            ..Self::default()
+        }
+    }
+
     /// Conversations where an agent replied: tasks for the user.
     pub fn replies(&self) -> usize {
         self.open
@@ -159,10 +207,12 @@ impl ConversationTasks {
     /// Re-read the conversations. Returns true when an agent replied since
     /// the last scan (not on the first scan).
     pub fn scan(&mut self) -> bool {
-        self.open = conversation::list()
+        let dir = or_usual_dir(&self.dir).unwrap_or_default();
+        self.open = conversation::list_in(&dir)
             .into_iter()
             .filter(|(_, c)| c.status == ConvStatus::Open)
             .collect();
+        self.drafts = conversation::drafts_in(&dir);
         let mut new = false;
         for (_, c) in &self.open {
             if c.waiting_for_user()
@@ -190,18 +240,47 @@ impl ConversationTasks {
         message: String,
     ) {
         self.compose = Some(Compose {
+            draft: None,
             kind,
             title: String::new(),
             to: String::new(),
             message,
             repo,
             pr: pr.map(|n| n.to_string()).unwrap_or_default(),
-            refs: refs
-                .iter()
-                .map(FileRef::display)
-                .collect::<Vec<_>>()
-                .join(" "),
+            refs: join_refs(&refs),
             files: Vec::new(),
+            pick: false,
+            error: None,
+        });
+    }
+
+    /// Open the dialog with a draft in it.
+    fn edit_draft(&mut self, path: PathBuf, c: &Conversation) {
+        let message = c.last().map(|m| m.body.clone()).unwrap_or_default();
+        let context = c.context.as_ref();
+        self.compose = Some(Compose {
+            draft: Some((path, c.id.clone())),
+            kind: c.kind,
+            // A title taken from the message follows the message again.
+            title: if c.title == conversation::default_title(&message) {
+                String::new()
+            } else {
+                c.title.clone()
+            },
+            to: c.to.clone(),
+            message,
+            repo: context.map(|x| RepoEntry {
+                path: x.path.clone(),
+                host: x.host.clone(),
+                owner: x.owner.clone(),
+                name: x.name.clone(),
+            }),
+            pr: context
+                .and_then(|x| x.pr)
+                .map(|n| n.to_string())
+                .unwrap_or_default(),
+            refs: context.map(|x| join_refs(&x.refs)).unwrap_or_default(),
+            files: c.last().map(|m| m.attachments.clone()).unwrap_or_default(),
             pick: false,
             error: None,
         });
@@ -255,12 +334,8 @@ impl ConversationTasks {
                 {
                     dismiss = Some(path.clone());
                 }
-                let icon = match c.kind {
-                    ConvKind::Question => "💬",
-                    ConvKind::Task => "🛠",
-                };
                 ui.label(
-                    RichText::new(format!("{icon} {}", c.id))
+                    RichText::new(format!("{} {}", kind_icon(c.kind), c.id))
                         .strong()
                         .color(BLUE),
                 );
@@ -311,6 +386,75 @@ impl ConversationTasks {
         if let Some((p, id)) = open {
             self.open_view(p, id);
         }
+    }
+
+    /// One row per draft: edit it, send it or delete it.
+    pub fn draft_rows(&mut self, ui: &mut egui::Ui) {
+        let now = now();
+        let mut edit = None;
+        let mut send = None;
+        let mut delete = None;
+        for (path, c) in &self.drafts {
+            ui.horizontal(|ui| {
+                if ui
+                    .button("Edit…")
+                    .on_hover_text("Change the draft: its text, kind, files and the rest")
+                    .clicked()
+                {
+                    edit = Some((path.clone(), c.clone()));
+                }
+                if ui
+                    .button(send_label(c.kind))
+                    .on_hover_text("Send the draft: agents see it from now on")
+                    .clicked()
+                {
+                    send = Some(path.clone());
+                }
+                if self.confirm_delete.as_ref() == Some(path) {
+                    if ui
+                        .button(RichText::new("Delete?").color(RED))
+                        .on_hover_text("Delete the draft; it was never sent")
+                        .clicked()
+                    {
+                        delete = Some(path.clone());
+                    }
+                    if ui.button("Keep").clicked() {
+                        self.confirm_delete = None;
+                    }
+                } else if ui
+                    .button("🗑")
+                    .on_hover_text("Delete the draft without sending it")
+                    .clicked()
+                {
+                    self.confirm_delete = Some(path.clone());
+                }
+                ui.label(RichText::new(format!("{} {}", kind_icon(c.kind), c.id)).weak());
+                ui.label(RichText::new("DRAFT").strong().color(ORANGE))
+                    .on_hover_text("Only you see it until you send it");
+                ui.label(&c.title);
+                let saved = c.last().map_or(c.created_at.as_str(), |m| m.at.as_str());
+                ui.weak(format!(
+                    "not sent; saved {}",
+                    crate::pr_dialog::since(saved, now)
+                ));
+                if !c.to.is_empty() {
+                    ui.weak(format!("for {}", c.to));
+                }
+            });
+        }
+        if let Some((path, c)) = edit {
+            self.edit_draft(path, &c);
+        }
+        let done = match (send, delete) {
+            (Some(p), _) => conversation::activate(&p),
+            (_, Some(p)) => conversation::delete_draft(&p),
+            _ => return,
+        };
+        self.confirm_delete = None;
+        if let Err(e) = done {
+            self.error = Some(format!("{e:#}"));
+        }
+        self.scan();
     }
 
     /// The compose and conversation dialogs, when open.
@@ -385,10 +529,14 @@ impl ConversationTasks {
         };
         let mut close = false;
         let mut send = false;
+        let mut save = false;
         let response = egui::Modal::new(egui::Id::unique("ask-agent")).show(ctx, |ui| {
             copy_ui::selectable(ui);
             ui.set_width(620.0);
-            ui.heading("Ask an agent");
+            match &f.draft {
+                None => ui.heading("Ask an agent"),
+                Some((_, id)) => ui.heading(format!("Draft {id} (not sent)")),
+            };
             ui.horizontal(|ui| {
                 ui.radio_value(&mut f.kind, ConvKind::Question, "Ask a question")
                     .on_hover_text("The agent replies; the reply becomes a task for you");
@@ -485,11 +633,17 @@ impl ConversationTasks {
             }
             ui.separator();
             ui.horizontal(|ui| {
-                let label = match f.kind {
-                    ConvKind::Question => "Send",
-                    ConvKind::Task => "Give task",
-                };
-                send = ui.button(label).clicked();
+                send = ui.button(send_label(f.kind)).clicked();
+                save = ui
+                    .button(match &f.draft {
+                        None => "Save as draft",
+                        Some(_) => "Save draft",
+                    })
+                    .on_hover_text(
+                        "Keep it for later. Agents and paired phones do not see a draft; edit, \
+                         send or delete it in the task list.",
+                    )
+                    .clicked();
                 close = ui.button("Cancel").clicked();
             });
         });
@@ -497,7 +651,7 @@ impl ConversationTasks {
             self.compose = None;
             return;
         }
-        if !send {
+        if !send && !save {
             return;
         }
         let built = (|| -> Result<Option<QuestionContext>, String> {
@@ -530,8 +684,28 @@ impl ConversationTasks {
             }))
         })();
         let result = built.and_then(|context| {
-            conversation::create(f.kind, &f.title, &f.to, context, &f.message, &f.files)
-                .map_err(|e| format!("{e:#}"))
+            let stored = || -> anyhow::Result<String> {
+                let mut new =
+                    Conversation::compose(f.kind, &f.title, &f.to, context, &f.message, &f.files)?;
+                match &f.draft {
+                    Some((path, _)) => conversation::update_draft(path, |c| {
+                        c.rewrite(new);
+                        if send {
+                            c.activate();
+                        }
+                        Ok(c.id.clone())
+                    }),
+                    None => {
+                        if save {
+                            new.status = ConvStatus::Draft;
+                        }
+                        let dir = or_usual_dir(&self.dir)
+                            .context("no data directory for conversations")?;
+                        conversation::add_new(&dir, new)
+                    }
+                }
+            };
+            stored().map_err(|e| format!("{e:#}"))
         });
         match result {
             Ok(id) => {
@@ -540,7 +714,7 @@ impl ConversationTasks {
                 self.scan();
                 // A question shows the conversation, waiting for the reply; a
                 // task just goes to the task list while the agent works.
-                if kind == ConvKind::Question {
+                if send && kind == ConvKind::Question {
                     if let Some((p, _)) = self.open.iter().find(|(_, c)| c.id == id) {
                         let p = p.clone();
                         self.open_view(p, id);
@@ -846,5 +1020,165 @@ mod tests {
 
         // Copying left the dialog open.
         assert!(t.view.is_some());
+    }
+
+    /// A directory for conversations, deleted at the end of the test.
+    struct Dir(PathBuf);
+
+    impl Dir {
+        fn new(name: &str) -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("ghvisualize-ui-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            Self(dir)
+        }
+
+        /// A draft from long ago, as `t1`.
+        fn add_draft(&self, kind: ConvKind) -> ConversationTasks {
+            let mut c = Conversation::compose(kind, "", "", None, "Check the logs", &[]).unwrap();
+            c.status = ConvStatus::Draft;
+            c.created_at = "2026-01-01T00:00:00Z".into();
+            c.messages[0].at = c.created_at.clone();
+            conversation::add_new(&self.0, c).unwrap();
+            let mut t = ConversationTasks::in_dir(self.0.clone());
+            t.scan();
+            assert_eq!((t.open.len(), t.drafts.len()), (0, 1));
+            t
+        }
+
+        fn t1(&self) -> Conversation {
+            conversation::load(&self.0.join("t1.json"))
+                .unwrap()
+                .expect("t1.json")
+        }
+    }
+
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// The task list's rows for conversations, in a window.
+    fn rows(t: &mut ConversationTasks) -> impl FnMut(&egui::Context) + '_ {
+        |ctx| {
+            egui::Window::new("list")
+                .default_width(1000.0)
+                .show(ctx, |ui| {
+                    t.rows(ui);
+                    t.draft_rows(ui);
+                });
+        }
+    }
+
+    fn compose(t: &mut ConversationTasks) -> impl FnMut(&egui::Context) + '_ {
+        |ctx| t.compose_dialog(ctx, &[])
+    }
+
+    fn click(h: &mut Harness, text: &str, show: &mut dyn FnMut(&egui::Context)) {
+        let at = h.find(text, show).center();
+        h.click(at, Primary, show);
+    }
+
+    #[test]
+    fn a_task_is_saved_as_a_draft_edited_and_sent() {
+        let dir = Dir::new("draft-edit");
+        let mut t = ConversationTasks::in_dir(dir.0.clone());
+        let repo = RepoEntry {
+            path: "/src/app".into(),
+            host: "github.com".into(),
+            owner: "o".into(),
+            name: "app".into(),
+        };
+        // As from a line of a pull request's diff, with two files attached.
+        t.start_with(
+            ConvKind::Task,
+            Some(repo),
+            Some(42),
+            vec![FileRef::parse("src/net.rs:80-95").unwrap()],
+            "Split the lock".into(),
+        );
+        t.compose.as_mut().unwrap().files = vec!["/a/one.png".into(), "/a/two.log".into()];
+        let mut h = Harness::new();
+        click(&mut h, "Save as draft", &mut compose(&mut t));
+        assert!(t.compose.is_none() && t.view.is_none());
+        assert_eq!((t.open.len(), t.drafts.len(), t.replies()), (0, 1, 0));
+        let c = dir.t1();
+        assert_eq!((c.status, c.kind), (ConvStatus::Draft, ConvKind::Task));
+        assert_eq!(c.messages[0].attachments, ["/a/one.png", "/a/two.log"]);
+        let context = c.context.clone().unwrap();
+        assert_eq!((context.path.as_str(), context.pr), ("/src/app", Some(42)));
+        assert_eq!(context.refs[0].display(), "src/net.rs:80-95");
+
+        // Edit it from its row: another kind, one file less, another text.
+        click(&mut h, "Edit…", &mut rows(&mut t));
+        h.find("Draft t1 (not sent)", &mut compose(&mut t));
+        click(&mut h, "Ask a question", &mut compose(&mut t));
+        click(&mut h, "✕", &mut compose(&mut t));
+        let left = t.compose.as_ref().unwrap().files.clone();
+        assert_eq!(left.len(), 1);
+        click(&mut h, "Split the lock", &mut compose(&mut t));
+        let select_all = egui::Event::Key {
+            key: egui::Key::A,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::COMMAND,
+        };
+        h.run(vec![select_all], &mut compose(&mut t));
+        h.run(
+            vec![egui::Event::Text("Is the lock needed?".into())],
+            &mut compose(&mut t),
+        );
+        click(&mut h, "Save draft", &mut compose(&mut t));
+        assert!(t.compose.is_none() && t.view.is_none());
+        let c = dir.t1();
+        assert_eq!((c.status, c.kind), (ConvStatus::Draft, ConvKind::Question));
+        assert_eq!(c.messages.len(), 1);
+        assert_eq!(c.messages[0].body, "Is the lock needed?");
+        assert_eq!(c.title, "Is the lock needed?");
+        assert_eq!(c.messages[0].attachments, left);
+        assert_eq!(c.context, Some(context));
+
+        // Sending it from the dialog shows the question, like a new one.
+        click(&mut h, "Edit…", &mut rows(&mut t));
+        click(&mut h, "Send", &mut compose(&mut t));
+        assert!(t.compose.is_none());
+        assert_eq!(t.view.as_ref().map(|v| v.id.as_str()), Some("t1"));
+        assert_eq!((t.open.len(), t.drafts.len()), (1, 0));
+        assert!(dir.t1().waiting_for_agent());
+    }
+
+    #[test]
+    fn a_draft_is_marked_and_sent_from_its_row() {
+        let dir = Dir::new("draft-send");
+        let mut t = dir.add_draft(ConvKind::Task);
+        let mut h = Harness::new();
+        h.find("DRAFT", &mut rows(&mut t));
+        h.find("Check the logs", &mut rows(&mut t));
+        h.find("not sent; saved", &mut rows(&mut t));
+        click(&mut h, "Give task", &mut rows(&mut t));
+        assert_eq!(t.error, None);
+        assert_eq!((t.open.len(), t.drafts.len()), (1, 0));
+        let c = dir.t1();
+        assert!(c.waiting_for_agent());
+        assert!(c.created_at.as_str() > "2026-01-01T00:00:00Z");
+        h.find("queued; no agent has taken it yet", &mut rows(&mut t));
+    }
+
+    #[test]
+    fn a_draft_is_deleted_after_a_confirmation() {
+        let dir = Dir::new("draft-delete");
+        let mut t = dir.add_draft(ConvKind::Question);
+        let mut h = Harness::new();
+        click(&mut h, "🗑", &mut rows(&mut t));
+        assert_eq!(dir.t1().status, ConvStatus::Draft);
+        click(&mut h, "Keep", &mut rows(&mut t));
+        assert_eq!(dir.t1().status, ConvStatus::Draft);
+        click(&mut h, "🗑", &mut rows(&mut t));
+        click(&mut h, "Delete?", &mut rows(&mut t));
+        assert_eq!(t.error, None);
+        assert!(t.open.is_empty() && t.drafts.is_empty());
+        assert!(!dir.0.join("t1.json").exists());
     }
 }

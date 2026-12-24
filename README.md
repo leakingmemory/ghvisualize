@@ -196,6 +196,16 @@ ghvisualize-agent reply t1 --from my-agent --body "…"           # questions
 ghvisualize-agent done t1 --from my-agent --body "…"            # tasks; --failed if it could not be done
 ```
 
+**Save as draft** in the dialog keeps the question or task for later
+instead of sending it, with its repository, pull request, lines and
+attachments. Drafts are at the end of the task list, marked **DRAFT** (the
+list's title counts them), and only you see them: `ghvisualize-agent` never
+lists a draft, not even with `inbox --all`, and refuses to read, take or
+answer one, and paired phones do not get it. **Edit…** opens the draft in the
+dialog, **Send** / **Give task** sends it, and 🗑 deletes it for good. Once
+sent it is like any new question or task: an agent waiting in `inbox --wait`
+gets it, and it counts as started at that moment, not when you wrote it.
+
 In a pull request's diff, right-click a code line for **Ask an agent about
 this line…** or **Give an agent a task about this line…**: the dialog opens
 with the repository, pull request and line filled in and the line's code
@@ -213,7 +223,8 @@ agent with its last poll, whether it is waiting in the inbox right now, its
 last action and the conversations it has taken (`ghvisualize-agent agents`
 prints the same). Conversations live in
 `~/.local/share/ghvisualize/conversations/` (`GHVISUALIZE_CONVERSATIONS_DIR`
-overrides it).
+overrides it), drafts too, with `"status": "draft"`: versions of ghvisualize
+and `ghvisualize-agent` from before drafts skip those files.
 
 In the diff window the draft appears as an "Agent review" panel with the
 recommendation and general notes, and inline: teal agent notes and orange
@@ -325,7 +336,8 @@ every 20 seconds; `ghvisualize-agent phone-sync` does one sync on demand
 
 - sends the phone every pending question and open conversation that changed
   since it was last sent, and the final state of those the phone has that
-  are no longer open (answered, declined, withdrawn, dismissed);
+  are no longer open (answered, declined, withdrawn, dismissed), but no
+  drafts;
 - applies what you did on the phone, as the app's own dialogs would:
   answering or declining a question, asking further in a conversation,
   dismissing one, and notes, which become a new question for the agents.

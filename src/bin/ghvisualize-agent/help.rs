@@ -135,7 +135,8 @@ The user gives agents work from the ghvisualize window (Agent → Ask an
 agent…): a question, which expects a reply, or a task, which expects the
 work done and a report when it is. Each is a conversation with an id (t1,
 t2, ...). inbox lists the open ones whose last message is the user's,
-oldest first:
+oldest first (by when the user sent them, which need not be the order of
+the ids):
   <ID> question|task [waiting for an agent] <title>
       started <when> [for <agent name>][; taken by <agent> <when>]
       about <repo> (clone <path>) [#PR] [files and lines]
@@ -151,6 +152,11 @@ other agents have taken. To work on one:
 The user may then follow up; the conversation stays yours and shows up in
 your inbox again.
 
+The user can also write drafts, to send later. A draft is private: inbox
+never lists it, not even with --all, and read, take, release, reply, done
+and ask --task refuse its id. Once the user sends it, it is a new question
+or task like any other (inbox --wait returns it), started at that moment.
+
 Options:
   --from NAME         Your name: list conversations addressed to you and
                       those for any agent (the user may address one agent).
@@ -160,7 +166,7 @@ Options:
   --wait              Block until at least one conversation waits.
   --timeout SECONDS   Stop waiting after this long.
   --all               List every conversation, also those waiting for the
-                      user and dismissed ones.
+                      user and dismissed ones (but never the user's drafts).
   --json              Print a JSON array of conversations (see `read`).
 
 Exit status: 0 when something was listed, 2 when nothing was (also when
@@ -288,7 +294,8 @@ the phone and signed by this installation. One sync, for each paired phone:
      saying why.
   3. Sends every pending question and open conversation that changed since
      it was last sent, and the final state of those the phone has that are
-     no longer open (answered, declined, withdrawn, dismissed).
+     no longer open (answered, declined, withdrawn, dismissed). Drafts the
+     user has not sent to the agents are not sent to phones either.
   4. Sends the repository status (open pull requests with CI, reviews and
      conflicts, the default branch's recent commits, the local clones) when
      it changed, and at most hourly when only its time did. It is the one
@@ -427,7 +434,8 @@ sees in the ghvisualize window who is working on it.
 Exit status:
   0  taken (or it was already yours)
   5  another agent has taken it: leave it and look at inbox again
-  1  errors, including a dismissed conversation
+  1  errors, including a dismissed conversation or a draft the user has
+     not sent
 
 The conversation stays yours when the user follows up. Give it back with
 `release`.

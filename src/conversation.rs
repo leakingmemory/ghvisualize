@@ -7,6 +7,13 @@
 //! `take` (only one agent can), and reply or report; that is a task for the
 //! user, who asks further or dismisses the conversation. Each conversation is
 //! a JSON file, changed only under its lock (see [`update`]).
+//!
+//! A conversation can start as a draft, which only the user sees until they
+//! send it. What serves agents and phones never gets one: [`list`] leaves
+//! drafts out and [`update`] refuses them; the app uses [`drafts_in`],
+//! [`update_draft`], [`activate`] and [`delete_draft`]. Versions from before
+//! drafts cannot read the status "draft", so they skip the file when listing
+//! and refuse to change it.
 
 use std::path::{Path, PathBuf};
 
@@ -49,6 +56,8 @@ pub enum ConvStatus {
     Open,
     /// The user closed it; agents leave it alone.
     Dismissed,
+    /// Written but not sent: only the user sees it, until [`activate`].
+    Draft,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,6 +90,8 @@ pub enum Refusal {
     /// Another agent took it.
     TakenBy(String),
     Dismissed,
+    /// The user has not sent it.
+    Draft,
 }
 
 impl std::fmt::Display for Refusal {
@@ -88,6 +99,9 @@ impl std::fmt::Display for Refusal {
         match self {
             Refusal::TakenBy(n) => write!(f, "{n} has taken it"),
             Refusal::Dismissed => f.write_str("the user dismissed it"),
+            Refusal::Draft => {
+                f.write_str("it is a draft the user has not sent yet, so agents cannot use it")
+            }
         }
     }
 }
@@ -121,7 +135,68 @@ pub struct Message {
     pub attachments: Vec<String>,
 }
 
+/// The title of a conversation without one: the first line of its message.
+pub fn default_title(message: &str) -> String {
+    message
+        .trim()
+        .lines()
+        .next()
+        .unwrap_or("")
+        .chars()
+        .take(100)
+        .collect()
+}
+
 impl Conversation {
+    /// A conversation with the user's first message, to be stored with
+    /// [`add_new`] or [`Self::rewrite`].
+    pub fn compose(
+        kind: ConvKind,
+        title: &str,
+        to: &str,
+        context: Option<QuestionContext>,
+        first: &str,
+        attachments: &[String],
+    ) -> Result<Self> {
+        if first.trim().is_empty() {
+            bail!("the message is empty");
+        }
+        let title = match title.trim() {
+            "" => default_title(first),
+            t => t.to_string(),
+        };
+        let mut c = Conversation {
+            title,
+            to: to.trim().to_string(),
+            context,
+            kind,
+            created_at: now_utc(),
+            ..Conversation::default()
+        };
+        c.add_with_files(first, attachments);
+        Ok(c)
+    }
+
+    /// Replace a draft's contents with `new`; it stays the same draft.
+    pub fn rewrite(&mut self, new: Conversation) {
+        *self = Conversation {
+            id: std::mem::take(&mut self.id),
+            created_at: std::mem::take(&mut self.created_at),
+            status: ConvStatus::Draft,
+            ..new
+        };
+    }
+
+    /// Send a draft. It counts as started now, whenever it was written.
+    pub fn activate(&mut self) {
+        let now = now_utc();
+        self.status = ConvStatus::Open;
+        for m in &mut self.messages {
+            m.at = now.clone();
+        }
+        self.created_at = now;
+    }
+
     pub fn last(&self) -> Option<&Message> {
         self.messages.last()
     }
@@ -170,11 +245,13 @@ impl Conversation {
             .and_then(|m| m.report)
     }
 
-    /// Whether `agent` may act on it: not dismissed, and not taken by
-    /// another agent.
+    /// Whether `agent` may act on it: not dismissed, not a draft, and not
+    /// taken by another agent.
     pub fn check_agent(&self, agent: &str) -> Result<(), Refusal> {
-        if self.status == ConvStatus::Dismissed {
-            return Err(Refusal::Dismissed);
+        match self.status {
+            ConvStatus::Open => {}
+            ConvStatus::Dismissed => return Err(Refusal::Dismissed),
+            ConvStatus::Draft => return Err(Refusal::Draft),
         }
         match &self.taken_by {
             Some(t) if !t.name.eq_ignore_ascii_case(agent.trim()) => {
@@ -256,30 +333,62 @@ pub fn save(path: &Path, c: &mut Conversation) -> Result<()> {
 /// Load, change and save a conversation under its lock, so concurrent
 /// changes (several agents, the app) are never lost and a `take` has exactly
 /// one winner. `f`'s result is returned; the file is saved only when `f`
-/// succeeds.
+/// succeeds. A draft fails with [`Refusal::Draft`] before `f` sees it.
 pub fn update<T>(path: &Path, f: impl FnOnce(&mut Conversation) -> Result<T>) -> Result<T> {
     with_lock(path, || {
-        let mut c = load(path)?.with_context(|| format!("{} does not exist", path.display()))?;
+        let mut c = load_existing(path)?;
+        if c.status == ConvStatus::Draft {
+            return Err(anyhow::Error::new(Refusal::Draft));
+        }
         let out = f(&mut c)?;
         save(path, &mut c)?;
         Ok(out)
     })
 }
 
-/// Start a conversation with the user's first message; returns its id.
-pub fn create(
-    kind: ConvKind,
-    title: &str,
-    to: &str,
-    context: Option<QuestionContext>,
-    first: &str,
-    attachments: &[String],
-) -> Result<String> {
-    let dir = conversations_dir().context("no data directory for conversations")?;
-    create_in(&dir, kind, title, to, context, first, attachments)
+/// [`update`] for a draft; fails when it is not one (any more). For the
+/// user's own window only: agents and phones must not see drafts.
+pub fn update_draft<T>(path: &Path, f: impl FnOnce(&mut Conversation) -> Result<T>) -> Result<T> {
+    with_lock(path, || {
+        let mut c = load_draft(path)?;
+        let out = f(&mut c)?;
+        save(path, &mut c)?;
+        Ok(out)
+    })
 }
 
-/// [`create`] in `dir`.
+/// Send a draft to the agents: from now on it is like a conversation that
+/// was just started.
+pub fn activate(path: &Path) -> Result<()> {
+    update_draft(path, |c| {
+        c.activate();
+        Ok(())
+    })
+}
+
+/// Delete a draft's file. (Dismissing it instead would show agents its text
+/// in `inbox --all`.)
+pub fn delete_draft(path: &Path) -> Result<()> {
+    with_lock(path, || {
+        load_draft(path)?;
+        std::fs::remove_file(path).with_context(|| format!("deleting {}", path.display()))
+    })
+}
+
+fn load_existing(path: &Path) -> Result<Conversation> {
+    load(path)?.with_context(|| format!("{} does not exist", path.display()))
+}
+
+fn load_draft(path: &Path) -> Result<Conversation> {
+    let c = load_existing(path)?;
+    if c.status != ConvStatus::Draft {
+        bail!("{} is not a draft any more", c.id);
+    }
+    Ok(c)
+}
+
+/// Start a conversation in `dir` with the user's first message; returns its
+/// id.
 pub fn create_in(
     dir: &Path,
     kind: ConvKind,
@@ -289,46 +398,53 @@ pub fn create_in(
     first: &str,
     attachments: &[String],
 ) -> Result<String> {
-    if first.trim().is_empty() {
-        bail!("the message is empty");
-    }
-    let last = list_in(dir)
+    add_new(
+        dir,
+        Conversation::compose(kind, title, to, context, first, attachments)?,
+    )
+}
+
+/// Store a new conversation (or draft) in `dir` under the next free id;
+/// returns the id.
+pub fn add_new(dir: &Path, mut c: Conversation) -> Result<String> {
+    let last = read_all(dir)
         .iter()
-        .filter_map(|(_, c)| c.id[1..].parse::<u64>().ok())
+        .map(|(_, c)| number(c))
         .max()
         .unwrap_or(0);
     let (id, path) = crate::agent::claim_numbered_file(dir, "t", last)?;
-    let title = match title.trim() {
-        "" => first
-            .lines()
-            .find(|l| !l.trim().is_empty())
-            .unwrap_or("")
-            .chars()
-            .take(100)
-            .collect(),
-        t => t.to_string(),
-    };
-    let mut c = Conversation {
-        id: id.clone(),
-        title,
-        to: to.trim().to_string(),
-        context,
-        kind,
-        created_at: now_utc(),
-        ..Conversation::default()
-    };
-    c.add_with_files(first, attachments);
+    c.id = id.clone();
     save(&path, &mut c)?;
     Ok(id)
 }
 
-/// Every conversation, oldest first.
+/// Every conversation but the drafts, oldest first.
 pub fn list() -> Vec<(PathBuf, Conversation)> {
     conversations_dir().map(|d| list_in(&d)).unwrap_or_default()
 }
 
-/// Every conversation in `dir`, oldest first.
+/// Every conversation in `dir` but the drafts, oldest first. A draft that
+/// was sent counts from then, though its id is from when it was written.
 pub fn list_in(dir: &Path) -> Vec<(PathBuf, Conversation)> {
+    let mut out = read_all(dir);
+    out.retain(|(_, c)| c.status != ConvStatus::Draft);
+    out
+}
+
+/// The user's drafts in `dir`, oldest first; not for agents or phones.
+pub fn drafts_in(dir: &Path) -> Vec<(PathBuf, Conversation)> {
+    let mut out = read_all(dir);
+    out.retain(|(_, c)| c.status == ConvStatus::Draft);
+    out
+}
+
+/// The number in a conversation's id.
+fn number(c: &Conversation) -> u64 {
+    c.id.get(1..).and_then(|n| n.parse().ok()).unwrap_or(0)
+}
+
+/// Every conversation in `dir`, drafts too, by when it was started.
+fn read_all(dir: &Path) -> Vec<(PathBuf, Conversation)> {
     let mut out: Vec<(PathBuf, Conversation)> = std::fs::read_dir(dir)
         .into_iter()
         .flatten()
@@ -338,12 +454,14 @@ pub fn list_in(dir: &Path) -> Vec<(PathBuf, Conversation)> {
             p.extension().is_some_and(|x| x == "json")
                 && p.file_stem()
                     .and_then(|s| s.to_str())
-                    .is_some_and(|s| conversation_path(s).is_ok())
+                    .is_some_and(|s| conversation_path_in(dir, s).is_ok())
         })
         // A file that is still being created is empty; skip it.
         .filter_map(|p| load(&p).ok().flatten().map(|c| (p, c)))
         .collect();
-    out.sort_by_key(|(_, c)| c.id[1..].parse::<u64>().unwrap_or(0));
+    out.sort_by(|(_, a), (_, b)| {
+        (a.created_at.as_str(), number(a)).cmp(&(b.created_at.as_str(), number(b)))
+    });
     out
 }
 
@@ -459,6 +577,156 @@ mod tests {
         std::fs::write(dir.join("t11.json"), "").unwrap();
         let ids: Vec<String> = list_in(&dir).into_iter().map(|(_, c)| c.id).collect();
         assert_eq!(ids, vec!["t1", "t2", "t10"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("ghvisualize-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    /// A draft written long ago, and a conversation sent after that.
+    fn draft_and_later_one(dir: &Path) -> PathBuf {
+        let old = |mut c: Conversation, at: &str| {
+            c.created_at = at.into();
+            c.messages[0].at = at.into();
+            c
+        };
+        let new = |text: &str| {
+            Conversation::compose(ConvKind::Task, "", "", None, text, &["/a/shot.png".into()])
+                .unwrap()
+        };
+        let mut draft = old(new("Later"), "2026-01-01T00:00:00Z");
+        draft.status = ConvStatus::Draft;
+        assert_eq!(add_new(dir, draft).unwrap(), "t1");
+        assert_eq!(
+            add_new(dir, old(new("Now"), "2026-02-01T00:00:00Z")).unwrap(),
+            "t2"
+        );
+        dir.join("t1.json")
+    }
+
+    fn ids(list: Vec<(PathBuf, Conversation)>) -> Vec<String> {
+        list.into_iter().map(|(_, c)| c.id).collect()
+    }
+
+    #[test]
+    fn a_draft_is_listed_and_changed_only_as_a_draft() {
+        let dir = scratch("draft-private");
+        let path = draft_and_later_one(&dir);
+        assert_eq!(ids(list_in(&dir)), ["t2"]);
+        assert_eq!(ids(drafts_in(&dir)), ["t1"]);
+
+        // Whatever wants to change conversations does not even see it.
+        let before = std::fs::read(&path).unwrap();
+        let e = update(&path, |_| -> Result<()> { panic!("saw the draft") }).unwrap_err();
+        assert_eq!(e.downcast_ref::<Refusal>(), Some(&Refusal::Draft));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        let mut c = load(&path).unwrap().unwrap();
+        assert!(!c.waiting_for_agent() && !c.waiting_for_user());
+        assert_eq!(c.take("a"), Err(Refusal::Draft));
+
+        // And what was sent cannot be handled as a draft.
+        let sent = dir.join("t2.json");
+        assert!(update_draft(&sent, |_| Ok(())).is_err());
+        assert!(activate(&sent).is_err() && delete_draft(&sent).is_err());
+        assert!(sent.exists());
+
+        // Its id is not given to another one.
+        std::fs::remove_file(&sent).unwrap();
+        let next = create_in(&dir, ConvKind::Question, "", "", None, "Hi", &[]).unwrap();
+        assert_eq!(next, "t2");
+
+        delete_draft(&path).unwrap();
+        assert!(!path.exists() && !path.with_extension("lock").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn rewriting_a_draft_keeps_its_identity() {
+        let dir = scratch("draft-rewrite");
+        let path = draft_and_later_one(&dir);
+        let new = Conversation::compose(
+            ConvKind::Question,
+            "",
+            "bot",
+            None,
+            "\n  What now? \nMore",
+            &[],
+        )
+        .unwrap();
+        update_draft(&path, |c| {
+            c.rewrite(new);
+            Ok(())
+        })
+        .unwrap();
+        let c = load(&path).unwrap().unwrap();
+        assert_eq!((c.id.as_str(), c.status), ("t1", ConvStatus::Draft));
+        assert_eq!(c.created_at, "2026-01-01T00:00:00Z");
+        assert_eq!((c.kind, c.to.as_str()), (ConvKind::Question, "bot"));
+        assert_eq!(c.title, "What now? ");
+        assert_eq!(c.messages.len(), 1);
+        assert_eq!(c.messages[0].body, "What now? \nMore");
+        assert!(c.messages[0].attachments.is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_sent_draft_counts_from_when_it_was_sent() {
+        let dir = scratch("draft-activate");
+        let path = draft_and_later_one(&dir);
+        let before = now_utc();
+        activate(&path).unwrap();
+        // After the one that was sent before it, despite its lower id.
+        assert_eq!(ids(list_in(&dir)), ["t2", "t1"]);
+        assert!(drafts_in(&dir).is_empty());
+        let c = load(&path).unwrap().unwrap();
+        assert!(c.waiting_for_agent());
+        assert!(c.created_at >= before);
+        assert_eq!(c.messages[0].at, c.created_at);
+        assert_eq!(c.messages[0].body, "Later");
+        assert_eq!(c.messages[0].attachments, ["/a/shot.png"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The conversation file as versions from before drafts read it (their
+    /// types, as of 3320b86, without the fields that did not matter).
+    #[test]
+    fn versions_without_drafts_skip_them_and_read_sent_ones() {
+        #[derive(Debug, Default, PartialEq, Deserialize)]
+        #[serde(rename_all = "kebab-case")]
+        enum OldStatus {
+            #[default]
+            Open,
+            Dismissed,
+        }
+        #[derive(Debug, Deserialize)]
+        struct OldConversation {
+            id: String,
+            messages: Vec<Message>,
+            #[serde(default)]
+            status: OldStatus,
+        }
+        let dir = scratch("draft-old");
+        let path = draft_and_later_one(&dir);
+        let read =
+            || serde_json::from_str::<OldConversation>(&std::fs::read_to_string(&path).unwrap());
+        // Listing skips files that fail to load; changing one fails before
+        // anything is written. The error does not show the text.
+        let e = read().unwrap_err().to_string();
+        assert!(e.contains("unknown variant `draft`"), "{e}");
+        assert!(!e.contains("Later"), "{e}");
+        activate(&path).unwrap();
+        let c = read().unwrap();
+        assert_eq!((c.id.as_str(), c.status), ("t1", OldStatus::Open));
+        assert_eq!(c.messages[0].body, "Later");
+        update(&path, |c| {
+            c.status = ConvStatus::Dismissed;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(read().unwrap().status, OldStatus::Dismissed);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

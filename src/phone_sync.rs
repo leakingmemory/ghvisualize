@@ -21,7 +21,8 @@
 //! 3. It sends every open question and conversation whose content changed
 //!    since it was last sent. Once an item is no longer open (answered,
 //!    declined, withdrawn, dismissed), its final state is sent once, if the
-//!    phone had it.
+//!    phone had it. The user's drafts stay on the desktop until they are
+//!    sent to the agents, and nothing the phone sends can change one.
 //! 4. It sends the repository status the app last saved
 //!    (`repo_status.rs`) when its content changed, and at most every
 //!    [`REPOS_HEARTBEAT`] when only its time did, so the phone can tell how
@@ -295,6 +296,16 @@ fn settle(result: Result<String>) -> Result<Outcome> {
     }
 }
 
+/// [`conversation::update`] refuses a draft; make that an outcome with
+/// `why`. A phone is never sent a draft, so this only meets an id the phone
+/// got wrong.
+fn refuse_draft(e: anyhow::Error, why: String) -> anyhow::Error {
+    match e.downcast_ref::<conversation::Refusal>() {
+        Some(conversation::Refusal::Draft) => refuse(why),
+        _ => e,
+    }
+}
+
 /// Apply an action to the questions and conversations in `local`, as the
 /// app's own dialogs would.
 pub fn apply(action: &Action, local: &Local) -> Result<Outcome> {
@@ -343,15 +354,25 @@ pub fn apply(action: &Action, local: &Local) -> Result<Outcome> {
                     "there is no conversation {id} on the desktop"
                 )));
             };
-            settle(conversation::update(&path, |c| {
-                if c.status == ConvStatus::Dismissed {
-                    return Err(refuse(format!(
-                        "{id} was dismissed, so this was not added: {body}"
-                    )));
-                }
-                c.add(Author::User, "", body);
-                Ok(format!("replied in {id}"))
-            }))
+            settle(
+                conversation::update(&path, |c| {
+                    if c.status == ConvStatus::Dismissed {
+                        return Err(refuse(format!(
+                            "{id} was dismissed, so this was not added: {body}"
+                        )));
+                    }
+                    c.add(Author::User, "", body);
+                    Ok(format!("replied in {id}"))
+                })
+                .map_err(|e| {
+                    refuse_draft(
+                        e,
+                        format!(
+                            "{id} is a draft that was not sent yet, so this was not added: {body}"
+                        ),
+                    )
+                }),
+            )
         }
         Action::Dismiss { conversation: id } => {
             let Some(path) = conversation_file(local, id)? else {
@@ -359,10 +380,18 @@ pub fn apply(action: &Action, local: &Local) -> Result<Outcome> {
                     "there is no conversation {id} on the desktop"
                 )));
             };
-            settle(conversation::update(&path, |c| {
-                c.status = ConvStatus::Dismissed;
-                Ok(format!("dismissed {id}"))
-            }))
+            settle(
+                conversation::update(&path, |c| {
+                    c.status = ConvStatus::Dismissed;
+                    Ok(format!("dismissed {id}"))
+                })
+                .map_err(|e| {
+                    refuse_draft(
+                        e,
+                        format!("{id} is a draft that was not sent yet; it was not dismissed"),
+                    )
+                }),
+            )
         }
         Action::Note { body } => {
             if body.trim().is_empty() {
@@ -463,6 +492,7 @@ fn items(local: &Local) -> Vec<Item> {
                 q.status == Status::Pending,
             )
         });
+    // The list has no drafts: those are not for phones.
     let conversations = conversation::list_in(&local.conversations)
         .into_iter()
         .map(|(_, c)| {
@@ -927,7 +957,9 @@ mod tests {
                 title: format!("Task {id}"),
                 kind: ConvKind::Task,
                 status,
-                created_at: "2027-01-15T08:00:00Z".into(),
+                // Before now, when a note from the phone starts one: they
+                // are listed by when they were started.
+                created_at: "2026-01-15T08:00:00Z".into(),
                 ..Conversation::default()
             };
             c.add(Author::User, "", "Please do it");
@@ -1391,6 +1423,46 @@ mod tests {
             "dismissed"
         );
         assert!(w.sync(T + 30).sent.is_empty());
+    }
+
+    #[test]
+    fn drafts_stay_on_the_desktop_until_they_are_sent() {
+        let w = World::new("drafts");
+        w.phone_mailbox().publish_cert().unwrap();
+        w.add_conversation("t1", ConvStatus::Draft);
+        let path = w.local.conversations.join("t1.json");
+        let r = w.sync(T);
+        assert_eq!(r.error, None);
+        assert!(r.sent.is_empty() && r.deferred.is_empty(), "{r:?}");
+
+        // The phone cannot act on it either; it only learns why.
+        let before = fs::read(&path).unwrap();
+        w.phone_sends(
+            r#"{"v":1,"type":"reply","body":"More","conversation_id":"t1"}"#,
+            T + 1,
+        );
+        w.phone_sends(r#"{"v":1,"type":"dismiss","conversation_id":"t1"}"#, T + 2);
+        let r = w.sync(T + 3);
+        assert_eq!(r.error, None);
+        assert!(r.applied.is_empty(), "{r:?}");
+        assert_eq!(r.refused.len(), 2, "{r:?}");
+        assert!(
+            r.refused.iter().all(|x| x.contains("t1 is a draft")),
+            "{r:?}"
+        );
+        assert_eq!(fs::read(&path).unwrap(), before);
+        let got = w.phone_receives(T + 10);
+        assert_eq!(keys_of(&got), ["text", "text"]);
+        for text in ["Please do it", "Task t1"] {
+            assert!(!format!("{got:?}").contains(text), "{got:?}");
+        }
+
+        // Sent to the agents, it goes to the phone like any new one.
+        conversation::activate(&path).unwrap();
+        let r = w.sync(T + 20);
+        assert_eq!(r.sent, ["conversation:t1"]);
+        let got = w.phone_receives(T + 21);
+        assert_eq!(got[0]["conversation"]["status"], "open");
     }
 
     #[test]
