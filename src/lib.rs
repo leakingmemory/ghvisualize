@@ -16,6 +16,7 @@ pub mod instance_key;
 pub mod merge;
 pub mod model;
 pub mod pairing;
+pub mod phone_drafts;
 pub mod phone_sync;
 pub mod presence;
 pub mod question;

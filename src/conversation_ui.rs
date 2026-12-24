@@ -14,7 +14,7 @@ use std::time::SystemTime;
 use anyhow::Context as _;
 use eframe::egui::{self, Color32, RichText};
 
-use crate::conversation::{self, Author, ConvKind, ConvStatus, Conversation, Report};
+use crate::conversation::{self, Author, ConvKind, ConvStatus, Conversation, DraftError, Report};
 use crate::copy_ui;
 use crate::model::RepoEntry;
 use crate::question::{FileRef, Question, QuestionContext};
@@ -28,9 +28,16 @@ pub enum ConversationAction {
     OpenPr(RepoEntry, u64),
 }
 
+/// The draft a dialog edits, as it was when the dialog opened.
+struct Edited {
+    path: PathBuf,
+    id: String,
+    rev: String,
+}
+
 struct Compose {
-    /// The draft being edited (its file and id); None for a new message.
-    draft: Option<(PathBuf, String)>,
+    /// The draft being edited; None for a new message.
+    draft: Option<Edited>,
     kind: ConvKind,
     title: String,
     to: String,
@@ -259,7 +266,11 @@ impl ConversationTasks {
         let message = c.last().map(|m| m.body.clone()).unwrap_or_default();
         let context = c.context.as_ref();
         self.compose = Some(Compose {
-            draft: Some((path, c.id.clone())),
+            draft: Some(Edited {
+                path,
+                id: c.id.clone(),
+                rev: c.rev(),
+            }),
             kind: c.kind,
             // A title taken from the message follows the message again.
             title: if c.title == conversation::default_title(&message) {
@@ -408,7 +419,7 @@ impl ConversationTasks {
                     .on_hover_text("Send the draft: agents see it from now on")
                     .clicked()
                 {
-                    send = Some(path.clone());
+                    send = Some((path.clone(), c.rev()));
                 }
                 if self.confirm_delete.as_ref() == Some(path) {
                     if ui
@@ -416,7 +427,7 @@ impl ConversationTasks {
                         .on_hover_text("Delete the draft; it was never sent")
                         .clicked()
                     {
-                        delete = Some(path.clone());
+                        delete = Some((path.clone(), c.rev()));
                     }
                     if ui.button("Keep").clicked() {
                         self.confirm_delete = None;
@@ -446,8 +457,8 @@ impl ConversationTasks {
             self.edit_draft(path, &c);
         }
         let done = match (send, delete) {
-            (Some(p), _) => conversation::activate(&p),
-            (_, Some(p)) => conversation::delete_draft(&p),
+            (Some((p, rev)), _) => conversation::activate(&p, &rev),
+            (_, Some((p, rev))) => conversation::delete_draft(&p, &rev),
             _ => return,
         };
         self.confirm_delete = None;
@@ -535,7 +546,7 @@ impl ConversationTasks {
             ui.set_width(620.0);
             match &f.draft {
                 None => ui.heading("Ask an agent"),
-                Some((_, id)) => ui.heading(format!("Draft {id} (not sent)")),
+                Some(d) => ui.heading(format!("Draft {} (not sent)", d.id)),
             };
             ui.horizontal(|ui| {
                 ui.radio_value(&mut f.kind, ConvKind::Question, "Ask a question")
@@ -640,8 +651,8 @@ impl ConversationTasks {
                         Some(_) => "Save draft",
                     })
                     .on_hover_text(
-                        "Keep it for later. Agents and paired phones do not see a draft; edit, \
-                         send or delete it in the task list.",
+                        "Keep it for later. Agents do not see a draft; edit, send or delete it in \
+                         the task list, or on a paired phone.",
                     )
                     .clicked();
                 close = ui.button("Cancel").clicked();
@@ -688,7 +699,7 @@ impl ConversationTasks {
                 let mut new =
                     Conversation::compose(f.kind, &f.title, &f.to, context, &f.message, &f.files)?;
                 match &f.draft {
-                    Some((path, _)) => conversation::update_draft(path, |c| {
+                    Some(d) => conversation::update_draft(&d.path, &d.rev, |c| {
                         c.rewrite(new);
                         if send {
                             c.activate();
@@ -705,7 +716,17 @@ impl ConversationTasks {
                     }
                 }
             };
-            stored().map_err(|e| format!("{e:#}"))
+            stored().map_err(|e| {
+                // Changed on a phone, say: neither version replaces the other.
+                if e.is::<DraftError>() {
+                    f.draft = None;
+                    return format!(
+                        "{e:#}. This text is a new message now: send it, save it as another \
+                         draft, or cancel."
+                    );
+                }
+                format!("{e:#}")
+            })
         });
         match result {
             Ok(id) => {
@@ -1147,6 +1168,35 @@ mod tests {
         assert_eq!(t.view.as_ref().map(|v| v.id.as_str()), Some("t1"));
         assert_eq!((t.open.len(), t.drafts.len()), (1, 0));
         assert!(dir.t1().waiting_for_agent());
+    }
+
+    /// The dialog and the list do not overwrite, send or delete what a phone
+    /// made of the draft meanwhile.
+    #[test]
+    fn a_draft_changed_elsewhere_is_not_overwritten() {
+        let dir = Dir::new("draft-elsewhere");
+        let mut t = dir.add_draft(ConvKind::Task);
+        let mut h = Harness::new();
+        click(&mut h, "Edit…", &mut rows(&mut t));
+        let path = dir.0.join("t1.json");
+        conversation::update_draft(&path, &dir.t1().rev(), |c| {
+            c.edit(ConvKind::Task, "From the phone");
+            Ok(())
+        })
+        .unwrap();
+        // The list still shows the version before that.
+        click(&mut h, "Give task", &mut rows(&mut t));
+        assert_eq!(t.error.take().unwrap(), "the draft was changed meanwhile");
+        assert_eq!(dir.t1().status, ConvStatus::Draft);
+
+        click(&mut h, "Save draft", &mut compose(&mut t));
+        h.find("the draft was changed meanwhile", &mut compose(&mut t));
+        assert_eq!(dir.t1().messages[0].body, "From the phone");
+        // What was written is not lost: it can become a draft of its own.
+        click(&mut h, "Save as draft", &mut compose(&mut t));
+        assert!(t.compose.is_none());
+        let texts: Vec<&str> = t.drafts.iter().map(|(_, c)| c.title.as_str()).collect();
+        assert_eq!(texts, ["From the phone", "Check the logs"]);
     }
 
     #[test]

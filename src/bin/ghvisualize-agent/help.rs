@@ -287,15 +287,17 @@ the phone and signed by this installation. One sync, for each paired phone:
      and daily anyway, so the phone can always encrypt to a current key.
   2. Takes the phone's messages and applies them, as the app's dialogs would:
      an answer to a question (or declining it), a reply in a conversation,
-     dismissing a conversation, or a note, which becomes a new question for
-     the agents (a conversation, as if asked with Agent → Ask an agent…).
+     dismissing a conversation, a note, which becomes a new question for
+     the agents (a conversation, as if asked with Agent → Ask an agent…), or
+     what the user did with their own drafts.
      What cannot be applied (the question was answered meanwhile, the
      answer does not fit its options) is sent back to the phone as a note
      saying why.
   3. Sends every pending question and open conversation that changed since
      it was last sent, and the final state of those the phone has that are
-     no longer open (answered, declined, withdrawn, dismissed). Drafts the
-     user has not sent to the agents are not sent to phones either.
+     no longer open (answered, declined, withdrawn, dismissed). The user's
+     drafts go to their phones too, but stay private: nothing printed here
+     quotes one, and the inbox has it only once the user sends it.
   4. Sends the repository status (open pull requests with CI, reviews and
      conflicts, the default branch's recent commits, the local clones) when
      it changed, and at most hourly when only its time did. It is the one
@@ -314,9 +316,9 @@ Options:
   --json    Print a list with, for each phone: name, fingerprint,
             published_key (true/false), applied, refused, rejected (objects
             that did not verify; deleted), sent (\"question:q3\",
-            \"conversation:t2\", \"repos\" or \"note\"), deferred (changed again
-            within the same second; sent next time) and error (absent when it
-            worked).
+            \"conversation:t2\", \"repos\", \"drafts\" or \"note\"), deferred
+            (changed again within the same second; sent next time) and error
+            (absent when it worked).
 
 Exit status: 0 when every phone synced, 1 when one failed.
 

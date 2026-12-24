@@ -146,7 +146,8 @@ fn a_waiting_inbox_gets_a_draft_once_it_is_sent() {
         .unwrap();
     std::thread::sleep(Duration::from_millis(2500));
     assert!(waiting.try_wait().unwrap().is_none(), "it saw the draft");
-    conversation::activate(&w.draft()).unwrap();
+    let draft = conversation::load(&w.draft()).unwrap().unwrap();
+    conversation::activate(&w.draft(), &draft.rev()).unwrap();
     let out = waiting.wait_with_output().unwrap();
     assert_eq!(out.status.code(), Some(0));
     assert_eq!(ids(&out), ["t1"]);
@@ -161,4 +162,60 @@ fn a_waiting_inbox_gets_a_draft_once_it_is_sent() {
     assert_eq!(out.status.code(), Some(0), "{}", text(&out));
     let out = w.run(&["done", "t1", "--from", "bot", "--body", "Done"]);
     assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+}
+
+/// A draft written on a paired phone is as private as one written here, and
+/// so is what the phone sync says about it.
+#[test]
+fn a_draft_from_a_phone_is_private_until_it_is_sent() {
+    use ghvisualize::phone_drafts::{self, DraftAction, DraftRef};
+    use ghvisualize::phone_sync::{Local, Outcome};
+    let w = World::new("phone");
+    std::fs::remove_file(w.draft()).unwrap();
+    let local = Local {
+        questions: w.0.join("questions"),
+        conversations: w.0.join("conversations"),
+        state: w.0.join("instance"),
+    };
+    let phone = |request: &str, action: DraftAction| {
+        let outcome = phone_drafts::apply(request, &action, &local).unwrap();
+        assert!(!format!("{outcome:?}").contains(SECRET), "{outcome:?}");
+        outcome
+    };
+    let new = DraftAction::New {
+        kind: ConvKind::Task,
+        text: SECRET.into(),
+        repo: None,
+        send: false,
+    };
+    assert_eq!(
+        phone("aaaa0001", new),
+        Outcome::Applied("saved a new draft".into())
+    );
+    for args in [
+        &["inbox"][..],
+        &["inbox", "--all"],
+        &["inbox", "--all", "--json"],
+        &["read", "t1"],
+        &["take", "t1", "--from", "bot"],
+    ] {
+        let out = w.run(args);
+        assert!(!out.status.success(), "{args:?}: {}", text(&out));
+        assert!(!text(&out).contains(SECRET), "{args:?}");
+    }
+    let draft = DraftRef {
+        id: "t1".into(),
+        rev: conversation::load(&w.draft()).unwrap().unwrap().rev(),
+    };
+    let stale = DraftRef {
+        rev: "0".repeat(32),
+        ..draft.clone()
+    };
+    assert!(matches!(
+        phone("aaaa0002", DraftAction::Send(stale)),
+        Outcome::Refused(_)
+    ));
+    assert_eq!(w.run(&["inbox"]).status.code(), Some(2));
+    phone("aaaa0003", DraftAction::Send(draft));
+    assert_eq!(ids(&w.run(&["inbox", "--json"])), ["t1"]);
 }

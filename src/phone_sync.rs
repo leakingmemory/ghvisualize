@@ -14,26 +14,30 @@
 //!    weekly).
 //! 2. It takes the phone's messages from the inbox and applies them to the
 //!    questions and conversations the app and `ghvisualize-agent` use: an
-//!    answer to a question, a reply in a conversation, dismissing one, or a
-//!    note, which starts a new conversation for the agents. An action that
-//!    cannot be applied (the question was answered meanwhile, say) is sent
-//!    back to the phone as a note saying why.
+//!    answer to a question, a reply in a conversation, dismissing one, a
+//!    note, which starts a new conversation for the agents, or writing,
+//!    changing, sending or deleting a draft (`phone_drafts.rs`). An action
+//!    that cannot be applied (the question was answered meanwhile, say) is
+//!    sent back to the phone as a note saying why.
 //! 3. It sends every open question and conversation whose content changed
 //!    since it was last sent. Once an item is no longer open (answered,
 //!    declined, withdrawn, dismissed), its final state is sent once, if the
-//!    phone had it. The user's drafts stay on the desktop until they are
-//!    sent to the agents, and nothing the phone sends can change one.
+//!    phone had it.
 //! 4. It sends the repository status the app last saved
 //!    (`repo_status.rs`) when its content changed, and at most every
 //!    [`REPOS_HEARTBEAT`] when only its time did, so the phone can tell how
 //!    current it is. It is read-only: the phone sends nothing about it.
+//! 5. It sends the list of the user's drafts when it changed, to a phone
+//!    that asked for them. (Agents never see a draft; this is the only way
+//!    one leaves the desktop.)
 //!
 //! The plaintext of each sealed message is UTF-8 JSON with a `type`, as the
 //! phone app defines it (`protocol/Envelope.kt`). Desktop to phone:
 //! ```text
 //! {"v":1,"type":"question","question":{…the question's JSON…}}
 //! {"v":1,"type":"conversation","conversation":{…the conversation's JSON…}}
-//! {"v":1,"type":"repos","repos":{"at":…,"repos":[…]}}   (repo_status::Snapshot)
+//! {"v":1,"type":"repos","repos":{"at":…,"repos":[…]},"drafts_on":false}   (repo_status::Snapshot)
+//! {"v":1,"type":"drafts","drafts":{"list":[…],"done":[…]}}   (phone_drafts::DraftList)
 //! {"v":1,"type":"text","body":"…"}
 //! ```
 //! Phone to desktop:
@@ -42,9 +46,23 @@
 //! {"v":1,"type":"reply","body":"…","conversation_id":"t3"}
 //! {"v":1,"type":"dismiss","conversation_id":"t3"}
 //! {"v":1,"type":"text","body":"…"}
+//! {"v":1,"type":"drafts-on"}
+//! {"v":1,"type":"draft-save","body":"…","request":"…","kind":"task","repo":"o/app","clone":"app","send":false}
+//! {"v":1,"type":"draft-save","body":"…","conversation_id":"t5","request":"…","rev":"…","kind":"task","send":false}
+//! {"v":1,"type":"draft-send","conversation_id":"t5","request":"…","rev":"…"}
+//! {"v":1,"type":"draft-delete","conversation_id":"t5","request":"…","rev":"…"}
 //! ```
-//! (`status` is `answered` or `declined`.) Like the phone, a plaintext that
-//! is not such JSON counts as a text.
+//! (`status` is `answered` or `declined`; `kind` is `question` or `task`.)
+//! Like the phone, a plaintext that is not a JSON object with a `type`
+//! counts as a text.
+//!
+//! **Drafts and older versions.** A phone app from before drafts would show
+//! a list of them as a note in raw JSON, and as a conversation a draft would
+//! look like open work; so a phone only gets drafts after it asked with
+//! `drafts-on`. It asks when a repository status says `"drafts_on":false`:
+//! this desktop has drafts for phones, but does not send them to this one.
+//! Older phones ignore the field; to a desktop without it, a newer phone
+//! sends nothing about drafts.
 //!
 //! The phone keeps one copy of each question and conversation: the one sent
 //! last (by `sent_at`, in seconds). So a new version of an item goes out
@@ -63,6 +81,7 @@ use crate::conversation::{self, Author, ConvKind, ConvStatus, Conversation};
 use crate::dropbox::{BlobStore, Mailbox, S3Config, S3Store, short_id};
 use crate::instance_key::InstanceKey;
 use crate::pairing::{self, Peer};
+use crate::phone_drafts::{self, Done, DraftAction, DraftList, DraftRef, RepoRef};
 use crate::question::{self, Question, Status};
 use crate::repo_status::{self, Snapshot};
 use crate::sealed::{self, ReceivingKeys};
@@ -80,6 +99,10 @@ const STALE_LOCK: Duration = Duration::from_secs(600);
 pub const REPOS_HEARTBEAT: u64 = 3600;
 /// The key of the repository status in `sync-<id>.json` and reports.
 const REPOS: &str = "repos";
+/// The same for the list of drafts.
+const DRAFTS: &str = "drafts";
+/// How many of a phone's handled requests are remembered.
+const MAX_DONE: usize = 200;
 
 /// A message for the phone.
 #[derive(Serialize)]
@@ -93,6 +116,11 @@ struct Outgoing<'a> {
     conversation: Option<&'a Conversation>,
     #[serde(skip_serializing_if = "Option::is_none")]
     repos: Option<&'a Snapshot>,
+    /// With `repos`: whether this phone gets the drafts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    drafts_on: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    drafts: Option<&'a DraftList>,
     #[serde(skip_serializing_if = "Option::is_none")]
     body: Option<&'a str>,
 }
@@ -105,6 +133,8 @@ impl<'a> Outgoing<'a> {
             question: None,
             conversation: None,
             repos: None,
+            drafts_on: None,
+            drafts: None,
             body: None,
         }
     }
@@ -132,11 +162,32 @@ pub fn conversation_message(c: &Conversation) -> Vec<u8> {
     .encode()
 }
 
-/// The plaintext of the repository status for the phone.
+/// The plaintext of the repository status alone, as versions from before
+/// drafts on phones send it.
 pub fn repos_message(snapshot: &Snapshot) -> Vec<u8> {
     Outgoing {
         repos: Some(snapshot),
         ..Outgoing::new(REPOS)
+    }
+    .encode()
+}
+
+/// The plaintext of the repository status for the phone, saying whether it
+/// gets the drafts.
+pub fn repos_and_drafts_message(snapshot: &Snapshot, drafts_on: bool) -> Vec<u8> {
+    Outgoing {
+        repos: Some(snapshot),
+        drafts_on: Some(drafts_on),
+        ..Outgoing::new(REPOS)
+    }
+    .encode()
+}
+
+/// The plaintext of the list of drafts for the phone.
+pub fn drafts_message(drafts: &DraftList) -> Vec<u8> {
+    Outgoing {
+        drafts: Some(drafts),
+        ..Outgoing::new(DRAFTS)
     }
     .encode()
 }
@@ -167,6 +218,24 @@ struct Incoming {
     choices: Option<Vec<String>>,
     #[serde(default)]
     text: Option<String>,
+    #[serde(default)]
+    rev: Option<String>,
+    #[serde(default, rename = "kind")]
+    conversation_kind: Option<String>,
+    #[serde(default)]
+    repo: Option<String>,
+    #[serde(default)]
+    clone: Option<String>,
+    #[serde(default)]
+    send: Option<bool>,
+}
+
+/// The id of the phone's request in a message, whatever else it says.
+fn request_id(plaintext: &[u8]) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_slice(plaintext).ok()?;
+    let id = v.get("request")?.as_str()?;
+    let ok = (8..=64).contains(&id.len()) && id.chars().all(|c| c.is_ascii_alphanumeric());
+    ok.then(|| id.to_string())
 }
 
 /// What the user did on the phone.
@@ -185,17 +254,33 @@ pub enum Action {
     Dismiss { conversation: String },
     /// Sent a note to the desktop.
     Note { body: String },
+    /// Nothing yet: the phone can show drafts and asks for them.
+    WantDrafts,
+    /// Wrote, changed, sent or deleted a draft.
+    Draft {
+        request: String,
+        action: DraftAction,
+    },
 }
 
 impl Action {
     /// The action in a message from the phone, or why it is not one.
     pub fn parse(plaintext: &[u8]) -> Result<Self, String> {
         let text = String::from_utf8_lossy(plaintext);
-        let Ok(e) = serde_json::from_str::<Incoming>(&text) else {
-            // Like the phone: anything that is not an envelope is a text.
-            return Ok(Action::Note {
-                body: text.trim().to_string(),
-            });
+        let e = match serde_json::from_str::<Incoming>(&text) {
+            Ok(e) => e,
+            Err(_) => {
+                // A malformed envelope is no note: a note goes to the agents,
+                // and this could be a draft.
+                let v = serde_json::from_str::<serde_json::Value>(&text).unwrap_or_default();
+                if let Some(kind) = v.get("type").and_then(|t| t.as_str()) {
+                    return Err(format!("a {kind:?} message that is not well-formed"));
+                }
+                // Like the phone: anything that is not an envelope is a text.
+                return Ok(Action::Note {
+                    body: text.trim().to_string(),
+                });
+            }
         };
         let kind = e.kind.as_str();
         let need = |v: Option<String>, field: &str| {
@@ -227,6 +312,54 @@ impl Action {
             "text" => Ok(Action::Note {
                 body: need(e.body, "a body")?,
             }),
+            "drafts-on" => Ok(Action::WantDrafts),
+            "draft-save" | "draft-send" | "draft-delete" => {
+                let request = request_id(plaintext)
+                    .ok_or_else(|| format!("a {kind:?} message without a request id"))?;
+                let draft = |id| -> Result<DraftRef, String> {
+                    Ok(DraftRef {
+                        id: need(Some(id), "conversation_id")?,
+                        rev: need(e.rev, "rev")?,
+                    })
+                };
+                let action = match (kind, e.conversation_id) {
+                    ("draft-save", id) => {
+                        let text = e.body.unwrap_or_default();
+                        let send = e.send.unwrap_or(false);
+                        let kind = match e.conversation_kind.as_deref() {
+                            Some("question") => ConvKind::Question,
+                            Some("task") => ConvKind::Task,
+                            other => {
+                                let other = other.unwrap_or_default();
+                                return Err(format!("a draft of the unknown kind {other:?}"));
+                            }
+                        };
+                        match id {
+                            Some(id) => DraftAction::Edit {
+                                draft: draft(id)?,
+                                kind,
+                                text,
+                                send,
+                            },
+                            None => DraftAction::New {
+                                kind,
+                                text,
+                                repo: e.repo.map(|name| RepoRef {
+                                    name,
+                                    clone: e.clone,
+                                }),
+                                send,
+                            },
+                        }
+                    }
+                    ("draft-send", Some(id)) => DraftAction::Send(draft(id)?),
+                    (_, Some(id)) => DraftAction::Delete(draft(id)?),
+                    (_, None) => {
+                        return Err(format!("a {kind:?} message without conversation_id"));
+                    }
+                };
+                Ok(Action::Draft { request, action })
+            }
             other => Err(format!("a message of the unknown type {other:?}")),
         }
     }
@@ -280,13 +413,13 @@ impl std::fmt::Display for Refusal {
 
 impl std::error::Error for Refusal {}
 
-fn refuse(why: impl Into<String>) -> anyhow::Error {
+pub(crate) fn refuse(why: impl Into<String>) -> anyhow::Error {
     anyhow::Error::new(Refusal(why.into()))
 }
 
 /// A refusal raised inside an update becomes an outcome; other errors
 /// (I/O, locks) stay errors, so the message is kept and tried again.
-fn settle(result: Result<String>) -> Result<Outcome> {
+pub(crate) fn settle(result: Result<String>) -> Result<Outcome> {
     match result {
         Ok(done) => Ok(Outcome::Applied(done)),
         Err(e) => match e.downcast_ref::<Refusal>() {
@@ -297,8 +430,8 @@ fn settle(result: Result<String>) -> Result<Outcome> {
 }
 
 /// [`conversation::update`] refuses a draft; make that an outcome with
-/// `why`. A phone is never sent a draft, so this only meets an id the phone
-/// got wrong.
+/// `why`. A phone gets drafts as such, not as conversations, so this only
+/// meets an id it got wrong.
 fn refuse_draft(e: anyhow::Error, why: String) -> anyhow::Error {
     match e.downcast_ref::<conversation::Refusal>() {
         Some(conversation::Refusal::Draft) => refuse(why),
@@ -408,6 +541,8 @@ pub fn apply(action: &Action, local: &Local) -> Result<Outcome> {
             )?;
             Ok(Outcome::Applied(format!("note: started {id}")))
         }
+        Action::WantDrafts => Ok(Outcome::Applied("the phone gets the drafts".into())),
+        Action::Draft { request, action } => phone_drafts::apply(request, action, local),
     }
 }
 
@@ -432,6 +567,12 @@ struct SyncState {
     /// "conversation:t2"): a digest of the message and when it was sent.
     #[serde(default)]
     sent: BTreeMap<String, Sent>,
+    /// The phone asked for the user's drafts.
+    #[serde(default)]
+    drafts: bool,
+    /// Its latest requests that were handled, oldest first.
+    #[serde(default)]
+    done: Vec<Done>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -454,9 +595,30 @@ impl SyncState {
     fn save(&self, path: &Path) -> Result<()> {
         crate::agent::write_atomic(path, serde_json::to_string_pretty(self)?.as_bytes())
     }
+
+    /// Have the list of drafts go out again, changed or not.
+    fn resend_drafts(&mut self) {
+        self.drafts = true;
+        if let Some(sent) = self.sent.get_mut(DRAFTS) {
+            sent.digest.clear();
+        }
+    }
+
+    fn is_done(&self, request: &str) -> bool {
+        self.done.iter().any(|d| d.request == request)
+    }
+
+    /// Note how a request ended; the next list of drafts tells the phone.
+    fn note_done(&mut self, request: String, refused: Option<String>) {
+        self.drafts = true;
+        self.done.push(Done { request, refused });
+        let excess = self.done.len().saturating_sub(MAX_DONE);
+        self.done.drain(..excess);
+    }
 }
 
-/// A question, conversation or the repository status as the phone gets it.
+/// A question, a conversation, the repository status or the list of drafts
+/// as the phone gets it.
 struct Item {
     key: String,
     message: Vec<u8>,
@@ -482,7 +644,7 @@ impl Item {
     }
 }
 
-fn items(local: &Local) -> Vec<Item> {
+fn items(local: &Local, state: &SyncState) -> Vec<Item> {
     let questions = question::list_in(&local.questions)
         .into_iter()
         .map(|(_, q)| {
@@ -492,7 +654,7 @@ fn items(local: &Local) -> Vec<Item> {
                 q.status == Status::Pending,
             )
         });
-    // The list has no drafts: those are not for phones.
+    // Drafts are not among these: to the phone they would be open work.
     let conversations = conversation::list_in(&local.conversations)
         .into_iter()
         .map(|(_, c)| {
@@ -517,10 +679,23 @@ fn items(local: &Local) -> Vec<Item> {
     if let Ok(Some(snapshot)) = repo_status::load(&repo_status::path_in(&local.state)) {
         items.push(Item {
             key: REPOS.into(),
-            message: repos_message(&snapshot),
-            digest: snapshot.digest(),
+            message: repos_and_drafts_message(&snapshot, state.drafts),
+            // With the other part: a phone learns at once that it can ask
+            // for the drafts.
+            digest: format!("{} drafts {}", snapshot.digest(), state.drafts),
             open: true,
             made_at: Some(snapshot.at),
+        });
+    }
+    if state.drafts {
+        let drafts = conversation::drafts_in(&local.conversations);
+        let message = drafts_message(&DraftList::new(&drafts, &state.done));
+        items.push(Item {
+            key: DRAFTS.into(),
+            digest: hex(&Sha256::digest(&message)),
+            message,
+            open: true,
+            made_at: None,
         });
     }
     items
@@ -550,7 +725,8 @@ pub struct PeerReport {
     /// replays; deleted.
     pub rejected: Vec<String>,
     /// What was sent: "question:q3", "conversation:t2", "repos" (the
-    /// repository status) or "note".
+    /// repository status), "drafts" (the list of the user's drafts) or
+    /// "note".
     pub sent: Vec<String>,
     /// Items changed again within the second they were last sent; they go
     /// out with the next pass.
@@ -660,10 +836,30 @@ fn sync_peer_in<S: BlobStore>(
     let mut applied = Vec::new();
     let received = mailbox
         .receive_each(now, |m| {
+            let request = request_id(&m.plaintext);
+            if request.as_ref().is_some_and(|r| state.is_done(r)) {
+                // The phone asks again, so it missed the answer.
+                state.resend_drafts();
+                return state.save(&state_path);
+            }
             let outcome = match Action::parse(&m.plaintext) {
-                Ok(action) => apply(&action, local)?,
+                Ok(action) => {
+                    if action == Action::WantDrafts {
+                        state.resend_drafts();
+                        state.save(&state_path)?;
+                    }
+                    apply(&action, local)?
+                }
                 Err(why) => Outcome::Refused(why),
             };
+            if let Some(request) = request {
+                let refused = match &outcome {
+                    Outcome::Refused(why) => Some(sentence(why)),
+                    Outcome::Applied(_) => None,
+                };
+                state.note_done(request, refused);
+                state.save(&state_path)?;
+            }
             match outcome {
                 Outcome::Applied(what) => applied.push(what),
                 Outcome::Refused(why) => {
@@ -687,7 +883,7 @@ fn sync_peer_in<S: BlobStore>(
     };
 
     // 3. What changed here.
-    let items = items(local);
+    let items = items(local, &state);
     let known: BTreeSet<&str> = items.iter().map(|i| i.key.as_str()).collect();
     let before = state.sent.len();
     state.sent.retain(|k, _| known.contains(k.as_str()));
@@ -1425,8 +1621,9 @@ mod tests {
         assert!(w.sync(T + 30).sent.is_empty());
     }
 
+    /// A phone app from before drafts never asks for them.
     #[test]
-    fn drafts_stay_on_the_desktop_until_they_are_sent() {
+    fn drafts_stay_on_the_desktop_unless_the_phone_asks() {
         let w = World::new("drafts");
         w.phone_mailbox().publish_cert().unwrap();
         w.add_conversation("t1", ConvStatus::Draft);
@@ -1458,11 +1655,515 @@ mod tests {
         }
 
         // Sent to the agents, it goes to the phone like any new one.
-        conversation::activate(&path).unwrap();
+        conversation::activate(&path, &w.conversation("t1").rev()).unwrap();
         let r = w.sync(T + 20);
         assert_eq!(r.sent, ["conversation:t1"]);
         let got = w.phone_receives(T + 21);
         assert_eq!(got[0]["conversation"]["status"], "open");
+    }
+
+    /// A list with every field, as in the phone app's `DraftsTest` (which
+    /// parses [`DRAFTS_VECTOR`]).
+    fn sample_drafts() -> DraftList {
+        DraftList {
+            list: vec![
+                phone_drafts::DraftSnap {
+                    id: "t5".into(),
+                    rev: "0f1e2d3c4b5a69788796a5b4c3d2e1f0".into(),
+                    kind: ConvKind::Task,
+                    title: "Split the \"net\" lock ✓".into(),
+                    to: "claude".into(),
+                    context: Some(crate::question::QuestionContext {
+                        host: "github.com".into(),
+                        owner: "o".into(),
+                        name: "app".into(),
+                        path: "/home/u/src/app".into(),
+                        pr: Some(42),
+                        refs: vec![question::FileRef::parse("src/net.rs:80-95").unwrap()],
+                    }),
+                    text: "Split the lock\nand test it".into(),
+                    cut: true,
+                    attachments: vec!["/home/u/shot.png".into()],
+                    saved_at: "2027-01-15T08:00:00Z".into(),
+                },
+                phone_drafts::DraftSnap {
+                    id: "t6".into(),
+                    rev: "00112233445566778899aabbccddeeff".into(),
+                    title: "Why?".into(),
+                    text: "Why?".into(),
+                    saved_at: "2027-01-15T08:01:00Z".into(),
+                    ..Default::default()
+                },
+            ],
+            more: 3,
+            done: vec![
+                Done {
+                    request: "aaaa1111bbbb2222".into(),
+                    refused: None,
+                },
+                Done {
+                    request: "cccc3333dddd4444".into(),
+                    refused: Some("A draft was not sent.".into()),
+                },
+            ],
+        }
+    }
+
+    /// [`sample_drafts`] as the phone gets it, byte for byte. The phone
+    /// app's `DraftsTest` has the same string.
+    const DRAFTS_VECTOR: &str = concat!(
+        r#"{"v":1,"type":"drafts","drafts":{"list":["#,
+        r#"{"id":"t5","rev":"0f1e2d3c4b5a69788796a5b4c3d2e1f0","kind":"task","#,
+        r#""title":"Split the \"net\" lock ✓","to":"claude","#,
+        r#""context":{"host":"github.com","owner":"o","name":"app","path":"/home/u/src/app","#,
+        r#""pr":42,"refs":[{"path":"src/net.rs","start_line":80,"line":95}]},"#,
+        r#""text":"Split the lock\nand test it","cut":true,"attachments":["/home/u/shot.png"],"#,
+        r#""saved_at":"2027-01-15T08:00:00Z"},"#,
+        r#"{"id":"t6","rev":"00112233445566778899aabbccddeeff","kind":"question","#,
+        r#""title":"Why?","text":"Why?","saved_at":"2027-01-15T08:01:00Z"}],"more":3,"#,
+        r#""done":[{"request":"aaaa1111bbbb2222"},"#,
+        r#"{"request":"cccc3333dddd4444","refused":"A draft was not sent."}]}}"#,
+    );
+
+    #[test]
+    fn the_drafts_are_an_envelope() {
+        let message = drafts_message(&sample_drafts());
+        assert_eq!(String::from_utf8(message.clone()).unwrap(), DRAFTS_VECTOR);
+        let v: serde_json::Value = serde_json::from_slice(&message).unwrap();
+        let back: DraftList = serde_json::from_value(v["drafts"].clone()).unwrap();
+        assert_eq!(back, sample_drafts());
+
+        // The repository status is as before, with one field more, which
+        // older phones ignore.
+        let message = repos_and_drafts_message(&sample_snapshot(), false);
+        assert_eq!(
+            String::from_utf8(message).unwrap(),
+            format!(
+                r#"{},"drafts_on":false}}"#,
+                REPOS_VECTOR.strip_suffix('}').unwrap()
+            )
+        );
+    }
+
+    /// The phone's messages about drafts, byte for byte as the phone app's
+    /// `DraftsTest` has them, and what they mean here.
+    #[test]
+    fn the_phones_draft_messages_parse() {
+        let draft = || DraftRef {
+            id: "t5".into(),
+            rev: "0f1e2d3c4b5a69788796a5b4c3d2e1f0".into(),
+        };
+        let vectors = [
+            (r#"{"v":1,"type":"drafts-on"}"#, None),
+            (
+                r#"{"v":1,"type":"draft-save","body":"Fix it","request":"aaaa1111bbbb2222","kind":"task","repo":"o/app","clone":"app2","send":false}"#,
+                Some(DraftAction::New {
+                    kind: ConvKind::Task,
+                    text: "Fix it".into(),
+                    repo: Some(RepoRef {
+                        name: "o/app".into(),
+                        clone: Some("app2".into()),
+                    }),
+                    send: false,
+                }),
+            ),
+            (
+                r#"{"v":1,"type":"draft-save","body":"Why?","request":"aaaa1111bbbb2222","kind":"question","send":true}"#,
+                Some(DraftAction::New {
+                    kind: ConvKind::Question,
+                    text: "Why?".into(),
+                    repo: None,
+                    send: true,
+                }),
+            ),
+            (
+                r#"{"v":1,"type":"draft-save","body":"Fix\nboth","conversation_id":"t5","request":"aaaa1111bbbb2222","rev":"0f1e2d3c4b5a69788796a5b4c3d2e1f0","kind":"task","send":false}"#,
+                Some(DraftAction::Edit {
+                    draft: draft(),
+                    kind: ConvKind::Task,
+                    text: "Fix\nboth".into(),
+                    send: false,
+                }),
+            ),
+            (
+                r#"{"v":1,"type":"draft-send","conversation_id":"t5","request":"aaaa1111bbbb2222","rev":"0f1e2d3c4b5a69788796a5b4c3d2e1f0"}"#,
+                Some(DraftAction::Send(draft())),
+            ),
+            (
+                r#"{"v":1,"type":"draft-delete","conversation_id":"t5","request":"aaaa1111bbbb2222","rev":"0f1e2d3c4b5a69788796a5b4c3d2e1f0"}"#,
+                Some(DraftAction::Delete(draft())),
+            ),
+        ];
+        for (json, action) in vectors {
+            let want = match action {
+                None => Action::WantDrafts,
+                Some(action) => Action::Draft {
+                    request: "aaaa1111bbbb2222".into(),
+                    action,
+                },
+            };
+            assert_eq!(Action::parse(json.as_bytes()), Ok(want), "{json}");
+        }
+        for bad in [
+            r#"{"type":"draft-save","body":"x","kind":"task"}"#,
+            r#"{"type":"draft-save","body":"x","kind":"task","request":"a b c d e"}"#,
+            r#"{"type":"draft-save","body":"x","kind":"poem","request":"aaaa1111"}"#,
+            r#"{"type":"draft-save","body":"x","kind":"task","request":"aaaa1111","conversation_id":"t5"}"#,
+            r#"{"type":"draft-send","request":"aaaa1111","rev":"00"}"#,
+            r#"{"type":"draft-delete","request":"aaaa1111","conversation_id":"t5"}"#,
+            // What cannot be read must not become a note: notes go to the
+            // agents.
+            r#"{"type":"draft-save","body":"x","kind":"task","request":"aaaa1111","send":"yes"}"#,
+            r#"{"type":"draft-save","body":["x"],"request":"aaaa1111"}"#,
+        ] {
+            let parsed = Action::parse(bad.as_bytes());
+            assert!(parsed.is_err(), "{bad}: {parsed:?}");
+        }
+    }
+
+    /// The text of the drafts in the following tests: no report may have it,
+    /// since `ghvisualize-agent phone-sync` prints reports.
+    const SECRET: &str = "Rewrite the parser";
+
+    impl World {
+        /// A world with a paired phone that asked for the drafts, and the
+        /// draft `t1`, with a file, a title of its own and a pull request.
+        fn with_draft(name: &str) -> Self {
+            let w = World::new(name);
+            w.phone_mailbox().publish_cert().unwrap();
+            let context = crate::question::QuestionContext {
+                owner: "o".into(),
+                name: "app".into(),
+                path: "/src/app".into(),
+                pr: Some(7),
+                ..Default::default()
+            };
+            let mut c = Conversation::compose(
+                ConvKind::Task,
+                "Parser",
+                "claude",
+                Some(context),
+                SECRET,
+                &["/a/shot.png".into()],
+            )
+            .unwrap();
+            c.status = ConvStatus::Draft;
+            conversation::add_new(&w.local.conversations, c).unwrap();
+            assert!(w.sync(T - 1).sent.is_empty());
+            w.phone_sends(r#"{"v":1,"type":"drafts-on"}"#, T);
+            assert_eq!(w.sync(T).sent, ["drafts"]);
+            w
+        }
+
+        /// The newest list of drafts among what the phone got.
+        fn drafts_on_phone(&self, now: u64) -> DraftList {
+            let got = self.phone_receives(now);
+            let last = got.iter().rfind(|m| m["type"] == "drafts");
+            serde_json::from_value(last.expect("a list")["drafts"].clone()).unwrap()
+        }
+
+        fn draft_ids(&self) -> Vec<String> {
+            conversation::drafts_in(&self.local.conversations)
+                .into_iter()
+                .map(|(_, c)| c.id)
+                .collect()
+        }
+
+        fn agents_see(&self) -> Vec<String> {
+            conversation::list_in(&self.local.conversations)
+                .into_iter()
+                .map(|(_, c)| c.id)
+                .collect()
+        }
+
+        /// The phone changes, sends or deletes the draft `id` as it has it
+        /// in the version `rev`.
+        fn phone_draft(&self, kind: &str, request: &str, id: &str, rev: &str, now: u64) {
+            let more = match kind {
+                "draft-save" => format!(r#","body":"{SECRET} from the phone","kind":"question""#),
+                _ => String::new(),
+            };
+            self.phone_sends(
+                &format!(
+                    r#"{{"v":1,"type":"{kind}","conversation_id":"{id}","request":"{request}","rev":"{rev}"{more}}}"#
+                ),
+                now,
+            );
+        }
+    }
+
+    #[test]
+    fn a_phone_asks_for_the_drafts_when_the_desktop_offers_them() {
+        let w = World::new("offer");
+        w.phone_mailbox().publish_cert().unwrap();
+        w.add_conversation("t1", ConvStatus::Draft);
+        let mut s = sample_snapshot();
+        s.at = T;
+        w.save_repos(&s);
+        // What was sent before this version had drafts for phones.
+        assert_eq!(w.sync(T).sent, ["repos"]);
+        let id = short_id(w.phone.public());
+        let state = w.local.file("sync", &id, "json");
+        let mut old: serde_json::Value =
+            serde_json::from_slice(&fs::read(&state).unwrap()).unwrap();
+        old["sent"]["repos"]["digest"] = s.digest().into();
+        old.as_object_mut().unwrap().remove("drafts");
+        old.as_object_mut().unwrap().remove("done");
+        fs::write(&state, old.to_string()).unwrap();
+
+        // The offer goes out at once, and only once; no drafts yet.
+        assert_eq!(w.sync(T + 1).sent, ["repos"]);
+        assert!(w.sync(T + 2).sent.is_empty());
+        let got = w.phone_receives(T + 3);
+        assert_eq!(keys_of(&got), ["repos", "repos"]);
+        assert_eq!(got[1]["drafts_on"], false);
+
+        w.phone_sends(r#"{"v":1,"type":"drafts-on"}"#, T + 4);
+        let r = w.sync(T + 4);
+        assert_eq!(r.sent, ["repos", "drafts"]);
+        assert!(r.refused.is_empty() && r.error.is_none(), "{r:?}");
+        let got = w.phone_receives(T + 5);
+        assert_eq!(find(&got, "repos")["drafts_on"], true);
+        let drafts = &find(&got, "drafts")["drafts"];
+        assert_eq!(drafts["list"][0]["id"], "t1");
+        assert!(w.sync(T + 6).sent.is_empty());
+        // Asking again gets them again (the phone may have lost them).
+        w.phone_sends(r#"{"v":1,"type":"drafts-on"}"#, T + 7);
+        assert_eq!(w.sync(T + 7).sent, ["drafts"]);
+    }
+
+    #[test]
+    fn a_phone_writes_changes_sends_and_deletes_drafts() {
+        let w = World::with_draft("phone-drafts");
+        let list = w.drafts_on_phone(T + 1);
+        assert_eq!((list.list.len(), list.more, list.done.len()), (1, 0, 0));
+        let d = &list.list[0];
+        assert_eq!((d.id.as_str(), d.text.as_str()), ("t1", SECRET));
+        assert_eq!(d.attachments, ["/a/shot.png"]);
+        assert_eq!(d.context.as_ref().unwrap().pr, Some(7));
+
+        // Changed: the file, the title and what it is about stay.
+        w.phone_draft("draft-save", "aaaa0001", "t1", &d.rev, T + 2);
+        let r = w.sync(T + 2);
+        assert_eq!(r.applied, ["changed a draft"]);
+        assert_eq!(r.sent, ["drafts"]);
+        let c = w.conversation("t1");
+        assert_eq!((c.status, c.kind), (ConvStatus::Draft, ConvKind::Question));
+        assert_eq!((c.title.as_str(), c.to.as_str()), ("Parser", "claude"));
+        assert_eq!(c.messages.len(), 1);
+        assert_eq!(c.messages[0].body, format!("{SECRET} from the phone"));
+        assert_eq!(c.messages[0].attachments, ["/a/shot.png"]);
+        assert_eq!(c.context.unwrap().path, "/src/app");
+        assert!(w.agents_see().is_empty());
+        let list = w.drafts_on_phone(T + 3);
+        assert_eq!(list.list[0].text, format!("{SECRET} from the phone"));
+        assert_ne!(list.list[0].rev, d.rev);
+        assert_eq!(
+            list.done,
+            [Done {
+                request: "aaaa0001".into(),
+                refused: None
+            }]
+        );
+
+        // Sent: open for the agents from now on, and to the phone too.
+        w.phone_draft("draft-send", "aaaa0002", "t1", &list.list[0].rev, T + 4);
+        let r = w.sync(T + 4);
+        assert_eq!(r.applied, ["sent t1"]);
+        assert_eq!(r.sent, ["conversation:t1", "drafts"]);
+        assert_eq!(w.agents_see(), ["t1"]);
+        let got = w.phone_receives(T + 5);
+        let t1 = &find(&got, "conversation:t1")["conversation"];
+        assert_eq!(t1["status"], "open");
+        let drafts = &find(&got, "drafts")["drafts"];
+        assert_eq!(drafts["list"], serde_json::json!([]));
+        assert_eq!(drafts["done"][1]["request"], "aaaa0002");
+
+        // A new draft, then another sent at once.
+        w.phone_sends(
+            &format!(r#"{{"v":1,"type":"draft-save","body":"{SECRET}","request":"aaaa0003","kind":"task","send":false}}"#),
+            T + 6,
+        );
+        w.phone_sends(
+            r#"{"v":1,"type":"draft-save","body":"Why?","request":"aaaa0004","kind":"question","send":true}"#,
+            T + 7,
+        );
+        let r = w.sync(T + 8);
+        assert_eq!(r.applied, ["saved a new draft", "started t3"]);
+        assert_eq!(w.draft_ids(), ["t2"]);
+        assert_eq!(w.agents_see(), ["t1", "t3"]);
+        assert!(!format!("{r:?}").contains(SECRET), "{r:?}");
+        let list = w.drafts_on_phone(T + 9);
+        assert_eq!((list.list.len(), list.list[0].id.as_str()), (1, "t2"));
+
+        // Deleted.
+        w.phone_draft("draft-delete", "aaaa0005", "t2", &list.list[0].rev, T + 10);
+        assert_eq!(w.sync(T + 10).applied, ["deleted a draft"]);
+        assert!(!w.local.conversations.join("t2.json").exists());
+        assert!(w.drafts_on_phone(T + 11).list.is_empty());
+        assert!(w.sync(T + 12).sent.is_empty());
+    }
+
+    /// What the phone did to a version of a draft that is not the desktop's
+    /// any more is not done, and the phone learns why.
+    #[test]
+    fn an_outdated_copy_of_a_draft_changes_nothing() {
+        let w = World::with_draft("outdated");
+        let path = w.local.conversations.join("t1.json");
+        let old = w.drafts_on_phone(T + 1).list[0].rev.clone();
+
+        conversation::update_draft(&path, &old, |c| {
+            c.edit(ConvKind::Task, "Leave the parser alone");
+            Ok(())
+        })
+        .unwrap();
+        let before = fs::read(&path).unwrap();
+        w.phone_draft("draft-save", "bbbb0001", "t1", &old, T + 2);
+        w.phone_draft("draft-send", "bbbb0002", "t1", &old, T + 3);
+        w.phone_draft("draft-delete", "bbbb0003", "t1", &old, T + 4);
+        let r = w.sync(T + 5);
+        assert_eq!(r.error, None);
+        assert!(r.applied.is_empty(), "{r:?}");
+        assert_eq!(
+            r.refused,
+            [
+                "the change to a draft was not saved, because the draft was changed meanwhile",
+                "a draft was not sent, because the draft was changed meanwhile",
+                "a draft was not deleted, because the draft was changed meanwhile",
+            ]
+        );
+        assert!(!format!("{r:?}").contains(SECRET), "{r:?}");
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert!(w.agents_see().is_empty());
+        assert_eq!(r.sent, ["note", "note", "note", "drafts"]);
+        let got = w.phone_receives(T + 6);
+        let notes: Vec<&str> = got.iter().filter_map(|m| m["body"].as_str()).collect();
+        assert!(
+            notes.contains(
+                &"Not done on the desktop: a draft was not sent, because the draft was \
+                  changed meanwhile."
+            ),
+            "{notes:?}"
+        );
+        let drafts = &find(&got, "drafts")["drafts"];
+        assert_eq!(drafts["list"][0]["text"], "Leave the parser alone");
+        assert_eq!(drafts["done"][0]["request"], "bbbb0001");
+        let refused = drafts["done"][0]["refused"].as_str().unwrap();
+        assert_eq!(
+            refused,
+            "the change to a draft was not saved, because the draft was changed meanwhile."
+        );
+
+        // Sent on the desktop meanwhile; then one that was deleted there.
+        let rev = w.conversation("t1").rev();
+        conversation::activate(&path, &rev).unwrap();
+        w.phone_draft("draft-save", "bbbb0004", "t1", &rev, T + 7);
+        w.phone_draft("draft-delete", "bbbb0005", "t1", &rev, T + 8);
+        w.phone_draft("draft-send", "bbbb0006", "t9", &rev, T + 9);
+        w.phone_draft("draft-send", "bbbb0007", "../t1", &rev, T + 10);
+        let r = w.sync(T + 11);
+        assert_eq!(
+            r.refused,
+            [
+                "the change to a draft was not saved, because the draft was sent meanwhile",
+                "a draft was not deleted, because the draft was sent meanwhile",
+                "a draft was not sent, because the draft was deleted meanwhile",
+                "a draft was not sent, because there is no such draft",
+            ]
+        );
+        let c = w.conversation("t1");
+        assert_eq!(c.status, ConvStatus::Open);
+        assert_eq!(c.messages[0].body, "Leave the parser alone");
+        // The phone's copy of it is gone from the list.
+        assert!(w.drafts_on_phone(T + 12).list.is_empty());
+
+        // Deleting what is deleted already is as the user wants it.
+        w.phone_draft("draft-delete", "bbbb0008", "t9", &rev, T + 13);
+        assert_eq!(w.sync(T + 13).applied, ["deleted a draft"]);
+    }
+
+    #[test]
+    fn a_repeated_request_is_carried_out_once() {
+        let w = World::with_draft("repeated");
+        let new = format!(
+            r#"{{"v":1,"type":"draft-save","body":"{SECRET} too","request":"cccc0001","kind":"task","send":false}}"#
+        );
+        // The phone sent it twice, as it does when the first try seemed to
+        // fail.
+        w.phone_sends(&new, T + 1);
+        w.phone_sends(&new, T + 2);
+        assert_eq!(w.sync(T + 3).applied, ["saved a new draft"]);
+        assert_eq!(w.draft_ids(), ["t1", "t2"]);
+        assert_eq!(w.drafts_on_phone(T + 4).done.len(), 1);
+
+        // Again: nothing is done, but the phone gets the answer again.
+        w.phone_sends(&new, T + 5);
+        let r = w.sync(T + 5);
+        assert!(r.applied.is_empty() && r.refused.is_empty(), "{r:?}");
+        assert_eq!(r.sent, ["drafts"]);
+        assert_eq!(w.drafts_on_phone(T + 6).done[0].request, "cccc0001");
+        assert_eq!(w.draft_ids(), ["t1", "t2"]);
+
+        // Not even when the draft was deleted since.
+        let path = w.local.conversations.join("t2.json");
+        conversation::delete_draft(&path, &w.conversation("t2").rev()).unwrap();
+        w.phone_sends(&new, T + 7);
+        w.sync(T + 7);
+        assert_eq!(w.draft_ids(), ["t1"]);
+
+        // A sync that ended after carrying requests out, before it could
+        // note that: the messages are taken again.
+        let rev = w.conversation("t1").rev();
+        let state = w.local.file("sync", &short_id(w.phone.public()), "json");
+        let before = fs::read(&state).unwrap();
+        w.phone_sends(&new.replace("cccc0001", "cccc0002"), T + 8);
+        w.phone_draft("draft-save", "cccc0003", "t1", &rev, T + 9);
+        assert_eq!(w.sync(T + 10).applied.len(), 2);
+        assert_eq!(w.draft_ids(), ["t1", "t2"]);
+        fs::write(&state, before).unwrap();
+        w.phone_sends(&new.replace("cccc0001", "cccc0002"), T + 11);
+        w.phone_draft("draft-save", "cccc0003", "t1", &rev, T + 12);
+        let r = w.sync(T + 13);
+        assert_eq!(r.applied, ["a repeated request, done before"; 2]);
+        assert!(r.refused.is_empty());
+        assert_eq!(w.draft_ids(), ["t1", "t2"]);
+        assert_eq!(w.drafts_on_phone(T + 14).done.len(), 3);
+    }
+
+    #[test]
+    fn the_desktops_own_changes_to_drafts_reach_the_phone() {
+        let w = World::with_draft("desktop-changes");
+        w.phone_receives(T + 1);
+        let path = w.local.conversations.join("t1.json");
+        conversation::update_draft(&path, &w.conversation("t1").rev(), |c| {
+            c.edit(ConvKind::Task, "Another text");
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(w.sync(T + 2).sent, ["drafts"]);
+        assert_eq!(w.drafts_on_phone(T + 3).list[0].text, "Another text");
+        conversation::delete_draft(&path, &w.conversation("t1").rev()).unwrap();
+        assert_eq!(w.sync(T + 4).sent, ["drafts"]);
+        assert!(w.drafts_on_phone(T + 5).list.is_empty());
+
+        // An unreadable request is answered too, and is no note for the
+        // agents.
+        w.phone_sends(
+            &format!(r#"{{"v":1,"type":"draft-save","body":["{SECRET}"],"request":"dddd0001"}}"#),
+            T + 6,
+        );
+        w.phone_sends(
+            &format!(
+                r#"{{"v":2,"type":"draft-pin","body":"{SECRET}","request":"dddd0002","rev":"0"}}"#
+            ),
+            T + 7,
+        );
+        let r = w.sync(T + 8);
+        assert_eq!((r.applied.len(), r.refused.len()), (0, 2), "{r:?}");
+        assert!(!format!("{r:?}").contains(SECRET), "{r:?}");
+        assert!(w.agents_see().is_empty() && w.draft_ids().is_empty());
+        let done = w.drafts_on_phone(T + 9).done;
+        assert!(done.len() == 2 && done.iter().all(|d| d.refused.is_some()));
     }
 
     #[test]
@@ -1549,8 +2250,9 @@ mod tests {
     /// phone's InteropStepTest reads it), `desktop-accept` (trust the phone
     /// that answered), `desktop-ask` (a pending question q1 and an open task
     /// t1), `desktop-repos` (saves [`sample_snapshot`] as the repository
-    /// status, made now), `desktop-sync` (one pass; fails on errors or
-    /// rejected objects), `desktop-show` (the questions and conversations).
+    /// status, made now), `desktop-draft` (a draft with a file and a pull
+    /// request), `desktop-sync` (one pass; fails on errors or rejected
+    /// objects), `desktop-show` (the questions, conversations and drafts).
     #[test]
     #[ignore]
     fn interop_step() {
@@ -1633,6 +2335,28 @@ mod tests {
                     snapshot.repos.len()
                 );
             }
+            "desktop-draft" => {
+                let context = crate::question::QuestionContext {
+                    host: "github.com".into(),
+                    owner: "o".into(),
+                    name: "app".into(),
+                    path: "/home/u/src/app".into(),
+                    pr: Some(7),
+                    ..Default::default()
+                };
+                let mut c = Conversation::compose(
+                    ConvKind::Task,
+                    "",
+                    "",
+                    Some(context),
+                    "Look at the flaky test ✓",
+                    &["/home/u/shot.png".into()],
+                )
+                .unwrap();
+                c.status = ConvStatus::Draft;
+                let id = conversation::add_new(&local.conversations, c).unwrap();
+                println!("saved the draft {id}");
+            }
             "desktop-sync" => {
                 let now = sealed::now();
                 let keys =
@@ -1653,6 +2377,18 @@ mod tests {
                     println!(
                         "{} {:?} {:?} {n} messages, last {last:?}",
                         c.id, c.kind, c.status
+                    );
+                }
+                for (_, c) in conversation::drafts_in(&local.conversations) {
+                    let m = c.last().unwrap();
+                    println!(
+                        "draft {} {:?} {:?} {:?} {:?} about {:?}",
+                        c.id,
+                        c.kind,
+                        c.title,
+                        m.body,
+                        m.attachments,
+                        c.context.as_ref().map(|x| (&x.path, x.pr))
                     );
                 }
             }

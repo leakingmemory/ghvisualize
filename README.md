@@ -201,10 +201,15 @@ instead of sending it, with its repository, pull request, lines and
 attachments. Drafts are at the end of the task list, marked **DRAFT** (the
 list's title counts them), and only you see them: `ghvisualize-agent` never
 lists a draft, not even with `inbox --all`, and refuses to read, take or
-answer one, and paired phones do not get it. **Edit…** opens the draft in the
-dialog, **Send** / **Give task** sends it, and 🗑 deletes it for good. Once
-sent it is like any new question or task: an agent waiting in `inbox --wait`
-gets it, and it counts as started at that moment, not when you wrote it.
+answer one. **Edit…** opens the draft in the dialog, **Send** / **Give task**
+sends it, and 🗑 deletes it for good. Once sent it is like any new question or
+task: an agent waiting in `inbox --wait` gets it, and it counts as started at
+that moment, not when you wrote it.
+
+Your paired phones have the drafts too: there you can read, change, send and
+delete them and write new ones (see [Phone sync](#phone-sync)). If a draft
+changed on the phone while the dialog had it open here, saving does not
+replace that version: the dialog says so and keeps your text as a new message.
 
 In a pull request's diff, right-click a code line for **Ask an agent about
 this line…** or **Give an agent a task about this line…**: the dialog opens
@@ -330,19 +335,23 @@ answers with a request only the code's secret can make. You trust the phone
 after comparing its fingerprint on both screens; paired phones are kept in
 `instance/peers.json`.
 
-**Phone sync.** While ghvisualize runs, it syncs with every paired phone
-every 20 seconds; `ghvisualize-agent phone-sync` does one sync on demand
-(for when the app is not running). Each sync:
+### Phone sync
+
+While ghvisualize runs, it syncs with every paired phone every 20 seconds;
+`ghvisualize-agent phone-sync` does one sync on demand (for when the app is
+not running). Each sync:
 
 - sends the phone every pending question and open conversation that changed
   since it was last sent, and the final state of those the phone has that
-  are no longer open (answered, declined, withdrawn, dismissed), but no
-  drafts;
+  are no longer open (answered, declined, withdrawn, dismissed);
 - applies what you did on the phone, as the app's own dialogs would:
   answering or declining a question, asking further in a conversation,
-  dismissing one, and notes, which become a new question for the agents.
+  dismissing one, notes, which become a new question for the agents, and
+  writing, changing, sending or deleting a draft.
   What cannot be applied (the question was answered meanwhile, say) goes
   back to the phone as a note saying why;
+- sends your **drafts** when they changed, to a phone whose app can show them
+  (it asks for them);
 - sends the **repository status** when it changed (read-only on the phone):
   for each monitored repository, the 20 most recently updated open pull
   requests (title, author, review state, CI, conflicts) and how many are
@@ -369,17 +378,45 @@ activity", what the recent syncs did; when a sync fails, the menu bar says
 `instance/sync-<id>.json`, the ids of its messages already taken (against
 replays) in `instance/seen-<id>.json`.
 
-The messages are UTF-8 JSON (`src/phone_sync.rs`, `src/repo_status.rs`):
+Drafts on the phone (`src/phone_drafts.rs`):
+
+- The phone gets the whole list, sealed like everything else: text, kind,
+  title, attached files' paths, repository, pull request and lines. A draft
+  you send or delete is not in the next list. Texts over 64 KiB are cut (the
+  phone can send and delete those drafts, not change them), and of more than
+  512 KiB of drafts only the newest go along.
+- The phone changes a draft's text and kind; everything else stays. A new one
+  can name a repository: the desktop looks it up in the repository status it
+  sent and refuses one that is not there. It never takes a path from a phone.
+- Each change names the version of the draft it was made to. If the draft was
+  changed, sent or deleted here meanwhile, nothing is done and the phone gets
+  a note; the app keeps your text.
+- Each change has a request id, kept in the conversation's file and in
+  `instance/sync-<id>.json`: the same request twice is done once.
+- What the sync reports (also in `ghvisualize-agent phone-sync`) never quotes
+  a draft.
+- A phone app from before drafts gets none, and nothing else changes for it.
+  To a desktop from before this, a newer app sends nothing about drafts and
+  says that it needs a newer version.
+
+The messages are UTF-8 JSON (`src/phone_sync.rs`, `src/phone_drafts.rs`,
+`src/repo_status.rs`):
 
 | Direction | Message |
 |---|---|
 | desktop → phone | `{"v":1,"type":"question","question":{…}}`: a question as `questions/<id>.json` has it |
 | desktop → phone | `{"v":1,"type":"conversation","conversation":{…}}`: a conversation as `conversations/<id>.json` has it |
-| desktop → phone | `{"v":1,"type":"repos","repos":{"at":…,"repos":[…]}}`: the repository status |
+| desktop → phone | `{"v":1,"type":"repos","repos":{"at":…,"repos":[…]},"drafts_on":false}`: the repository status; `drafts_on` says whether this phone gets the drafts (absent before drafts on phones) |
+| desktop → phone | `{"v":1,"type":"drafts","drafts":{"list":[{"id":"t5","rev":"…","kind":"task","title":"…","to":"…","context":{…},"text":"…","cut":true,"attachments":[…],"saved_at":"…"}],"more":3,"done":[{"request":"…","refused":"…"}]}}`: your drafts, how many older ones did not fit, and the phone's requests that were handled (`refused`: why one was not carried out) |
 | either way | `{"v":1,"type":"text","body":"…"}`: a note |
 | phone → desktop | `{"v":1,"type":"answer","question_id":"q3","status":"answered","choices":[…],"text":"…"}` (or `"declined"`) |
 | phone → desktop | `{"v":1,"type":"reply","body":"…","conversation_id":"t3"}` |
 | phone → desktop | `{"v":1,"type":"dismiss","conversation_id":"t3"}` |
+| phone → desktop | `{"v":1,"type":"drafts-on"}`: asks for the drafts, in answer to `"drafts_on":false` |
+| phone → desktop | `{"v":1,"type":"draft-save","body":"…","request":"…","kind":"task","repo":"o/app","clone":"app","send":false}`: a new question or task, kept as a draft or (`send`) sent; `repo` is optional, `clone` (the clone's folder) only when there are several |
+| phone → desktop | `{"v":1,"type":"draft-save","body":"…","conversation_id":"t5","request":"…","rev":"…","kind":"task","send":false}`: changes the version `rev` of a draft, and sends it if `send` |
+| phone → desktop | `{"v":1,"type":"draft-send","conversation_id":"t5","request":"…","rev":"…"}` |
+| phone → desktop | `{"v":1,"type":"draft-delete","conversation_id":"t5","request":"…","rev":"…"}` |
 
 ## Installing
 

@@ -9,16 +9,19 @@
 //! a JSON file, changed only under its lock (see [`update`]).
 //!
 //! A conversation can start as a draft, which only the user sees until they
-//! send it. What serves agents and phones never gets one: [`list`] leaves
-//! drafts out and [`update`] refuses them; the app uses [`drafts_in`],
-//! [`update_draft`], [`activate`] and [`delete_draft`]. Versions from before
-//! drafts cannot read the status "draft", so they skip the file when listing
-//! and refuse to change it.
+//! send it. What serves agents never gets one: [`list`] leaves drafts out and
+//! [`update`] refuses them. The app and the sync with the user's phones
+//! (`phone_drafts.rs`) use [`drafts_in`], [`update_draft`], [`activate`] and
+//! [`delete_draft`]; a change names the version it was made to
+//! ([`Conversation::rev`]), so that it never overwrites or sends another one.
+//! Versions from before drafts cannot read the status "draft", so they skip
+//! the file when listing and refuse to change it.
 
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::agent::{data_dir, now_utc, with_lock, write_atomic};
 use crate::question::QuestionContext;
@@ -47,6 +50,10 @@ pub struct Conversation {
     #[serde(default)]
     pub status: ConvStatus,
     pub created_at: String,
+    /// The phone's request that started it, or last changed it as a draft:
+    /// the same request again is not carried out twice (`phone_drafts.rs`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -107,6 +114,27 @@ impl std::fmt::Display for Refusal {
 }
 
 impl std::error::Error for Refusal {}
+
+/// Why a draft was not changed, sent or deleted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DraftError {
+    /// It says something else than the version the change was made to.
+    Changed,
+    Sent,
+    Deleted,
+}
+
+impl std::fmt::Display for DraftError {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(match self {
+            DraftError::Changed => "the draft was changed meanwhile",
+            DraftError::Sent => "the draft was sent meanwhile",
+            DraftError::Deleted => "the draft was deleted meanwhile",
+        })
+    }
+}
+
+impl std::error::Error for DraftError {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -182,9 +210,43 @@ impl Conversation {
         *self = Conversation {
             id: std::mem::take(&mut self.id),
             created_at: std::mem::take(&mut self.created_at),
+            request: self.request.take(),
             status: ConvStatus::Draft,
             ..new
         };
+    }
+
+    /// Change a draft's kind and text, keeping the rest. A title taken from
+    /// the text follows it.
+    pub fn edit(&mut self, kind: ConvKind, text: &str) {
+        let text = text.trim();
+        self.kind = kind;
+        let Some(m) = self.messages.last_mut() else {
+            self.add(Author::User, "", text);
+            return;
+        };
+        if self.title == default_title(&m.body) {
+            self.title = default_title(text);
+        }
+        m.body = text.to_string();
+        m.at = now_utc();
+    }
+
+    /// Identifies what a draft says: its kind, title, text and the rest, but
+    /// not when it was written.
+    pub fn rev(&self) -> String {
+        let messages: Vec<_> = self
+            .messages
+            .iter()
+            .map(|m| (&m.body, &m.attachments))
+            .collect();
+        let content = (self.kind, &self.title, &self.to, &self.context, messages);
+        let json = serde_json::to_vec(&content).expect("plain data serializes");
+        Sha256::digest(&json)
+            .iter()
+            .take(16)
+            .map(|b| format!("{b:02x}"))
+            .collect()
     }
 
     /// Send a draft. It counts as started now, whenever it was written.
@@ -346,31 +408,37 @@ pub fn update<T>(path: &Path, f: impl FnOnce(&mut Conversation) -> Result<T>) ->
     })
 }
 
-/// [`update`] for a draft; fails when it is not one (any more). For the
-/// user's own window only: agents and phones must not see drafts.
-pub fn update_draft<T>(path: &Path, f: impl FnOnce(&mut Conversation) -> Result<T>) -> Result<T> {
+/// [`update`] for a draft: `rev` is the version ([`Conversation::rev`]) the
+/// change was made to. Fails with a [`DraftError`] when the draft is another
+/// one now, or none any more. For the user's own window and phones only:
+/// agents must not see drafts.
+pub fn update_draft<T>(
+    path: &Path,
+    rev: &str,
+    f: impl FnOnce(&mut Conversation) -> Result<T>,
+) -> Result<T> {
     with_lock(path, || {
-        let mut c = load_draft(path)?;
+        let mut c = load_draft(path, rev)?;
         let out = f(&mut c)?;
         save(path, &mut c)?;
         Ok(out)
     })
 }
 
-/// Send a draft to the agents: from now on it is like a conversation that
-/// was just started.
-pub fn activate(path: &Path) -> Result<()> {
-    update_draft(path, |c| {
+/// Send a draft (its version `rev`) to the agents: from now on it is like a
+/// conversation that was just started.
+pub fn activate(path: &Path, rev: &str) -> Result<()> {
+    update_draft(path, rev, |c| {
         c.activate();
         Ok(())
     })
 }
 
-/// Delete a draft's file. (Dismissing it instead would show agents its text
-/// in `inbox --all`.)
-pub fn delete_draft(path: &Path) -> Result<()> {
+/// Delete the file of a draft (its version `rev`). (Dismissing it instead
+/// would show agents its text in `inbox --all`.)
+pub fn delete_draft(path: &Path, rev: &str) -> Result<()> {
     with_lock(path, || {
-        load_draft(path)?;
+        load_draft(path, rev)?;
         std::fs::remove_file(path).with_context(|| format!("deleting {}", path.display()))
     })
 }
@@ -379,10 +447,15 @@ fn load_existing(path: &Path) -> Result<Conversation> {
     load(path)?.with_context(|| format!("{} does not exist", path.display()))
 }
 
-fn load_draft(path: &Path) -> Result<Conversation> {
-    let c = load_existing(path)?;
+fn load_draft(path: &Path, rev: &str) -> Result<Conversation> {
+    let Some(c) = load(path)? else {
+        bail!(DraftError::Deleted);
+    };
     if c.status != ConvStatus::Draft {
-        bail!("{} is not a draft any more", c.id);
+        bail!(DraftError::Sent);
+    }
+    if c.rev() != rev {
+        bail!(DraftError::Changed);
     }
     Ok(c)
 }
@@ -431,11 +504,19 @@ pub fn list_in(dir: &Path) -> Vec<(PathBuf, Conversation)> {
     out
 }
 
-/// The user's drafts in `dir`, oldest first; not for agents or phones.
+/// The user's drafts in `dir`, oldest first; not for agents.
 pub fn drafts_in(dir: &Path) -> Vec<(PathBuf, Conversation)> {
     let mut out = read_all(dir);
     out.retain(|(_, c)| c.status == ConvStatus::Draft);
     out
+}
+
+/// Whether a phone's `request` started or changed a conversation or draft in
+/// `dir` already (see [`Conversation::request`]).
+pub fn has_request(dir: &Path, request: &str) -> bool {
+    read_all(dir)
+        .iter()
+        .any(|(_, c)| c.request.as_deref() == Some(request))
 }
 
 /// The number in a conversation's id.
@@ -629,8 +710,10 @@ mod tests {
 
         // And what was sent cannot be handled as a draft.
         let sent = dir.join("t2.json");
-        assert!(update_draft(&sent, |_| Ok(())).is_err());
-        assert!(activate(&sent).is_err() && delete_draft(&sent).is_err());
+        let rev = rev_of(&sent);
+        assert_eq!(why(update_draft(&sent, &rev, |_| Ok(()))), DraftError::Sent);
+        assert_eq!(why(activate(&sent, &rev)), DraftError::Sent);
+        assert_eq!(why(delete_draft(&sent, &rev)), DraftError::Sent);
         assert!(sent.exists());
 
         // Its id is not given to another one.
@@ -638,9 +721,94 @@ mod tests {
         let next = create_in(&dir, ConvKind::Question, "", "", None, "Hi", &[]).unwrap();
         assert_eq!(next, "t2");
 
-        delete_draft(&path).unwrap();
+        let rev = rev_of(&path);
+        delete_draft(&path, &rev).unwrap();
         assert!(!path.exists() && !path.with_extension("lock").exists());
+        assert_eq!(why(activate(&path, &rev)), DraftError::Deleted);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn rev_of(path: &Path) -> String {
+        load(path).unwrap().unwrap().rev()
+    }
+
+    fn why(r: Result<()>) -> DraftError {
+        *r.unwrap_err().downcast_ref().expect("a DraftError")
+    }
+
+    #[test]
+    fn a_change_to_another_version_of_a_draft_fails() {
+        let dir = scratch("draft-rev");
+        let path = draft_and_later_one(&dir);
+        let old = rev_of(&path);
+        // Saving it again with the same content is not a change.
+        update_draft(&path, &old, |c| {
+            c.edit(c.kind, "Later ");
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(rev_of(&path), old);
+
+        update_draft(&path, &old, |c| {
+            c.edit(ConvKind::Question, "Now?\nOr later?");
+            Ok(())
+        })
+        .unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let saw = |_: &mut Conversation| -> Result<()> { panic!("saw another version") };
+        assert_eq!(why(update_draft(&path, &old, saw)), DraftError::Changed);
+        assert_eq!(why(activate(&path, &old)), DraftError::Changed);
+        assert_eq!(why(delete_draft(&path, &old)), DraftError::Changed);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+
+        // Everything a draft says counts, when it was written does not.
+        let c = load(&path).unwrap().unwrap();
+        type Change = fn(&mut Conversation);
+        let changes: [Change; 6] = [
+            |c| c.kind = ConvKind::Task,
+            |c| c.title.push('!'),
+            |c| c.to = "bot".into(),
+            |c| c.context = Some(QuestionContext::default()),
+            |c| c.messages[0].body.push('!'),
+            |c| c.messages[0].attachments.clear(),
+        ];
+        for change in changes {
+            let mut d = c.clone();
+            change(&mut d);
+            assert_ne!(d.rev(), c.rev(), "{d:?}");
+        }
+        let mut d = c.clone();
+        d.created_at = "2026-03-01T00:00:00Z".into();
+        d.messages[0].at = d.created_at.clone();
+        d.request = Some("r".into());
+        assert_eq!(d.rev(), c.rev());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn editing_a_draft_keeps_the_rest_of_it() {
+        let context = QuestionContext {
+            owner: "o".into(),
+            pr: Some(7),
+            ..QuestionContext::default()
+        };
+        let files = ["/a/shot.png".to_string()];
+        let new = |title: &str| {
+            let context = Some(context.clone());
+            Conversation::compose(ConvKind::Task, title, "bot", context, "Fix it\nNow", &files)
+                .unwrap()
+        };
+        let mut c = new("");
+        c.edit(ConvKind::Question, " What is\nwrong? ");
+        // A title taken from the text follows it.
+        assert_eq!((c.kind, c.title.as_str()), (ConvKind::Question, "What is"));
+        assert_eq!((c.to.as_str(), &c.context), ("bot", &Some(context.clone())));
+        assert_eq!(c.messages.len(), 1);
+        assert_eq!(c.messages[0].body, "What is\nwrong?");
+        assert_eq!(c.messages[0].attachments, files);
+        let mut c = new("The build");
+        c.edit(ConvKind::Task, "Look at the build");
+        assert_eq!(c.title, "The build");
     }
 
     #[test]
@@ -656,7 +824,7 @@ mod tests {
             &[],
         )
         .unwrap();
-        update_draft(&path, |c| {
+        update_draft(&path, &rev_of(&path), |c| {
             c.rewrite(new);
             Ok(())
         })
@@ -677,7 +845,7 @@ mod tests {
         let dir = scratch("draft-activate");
         let path = draft_and_later_one(&dir);
         let before = now_utc();
-        activate(&path).unwrap();
+        activate(&path, &rev_of(&path)).unwrap();
         // After the one that was sent before it, despite its lower id.
         assert_eq!(ids(list_in(&dir)), ["t2", "t1"]);
         assert!(drafts_in(&dir).is_empty());
@@ -717,7 +885,7 @@ mod tests {
         let e = read().unwrap_err().to_string();
         assert!(e.contains("unknown variant `draft`"), "{e}");
         assert!(!e.contains("Later"), "{e}");
-        activate(&path).unwrap();
+        activate(&path, &rev_of(&path)).unwrap();
         let c = read().unwrap();
         assert_eq!((c.id.as_str(), c.status), ("t1", OldStatus::Open));
         assert_eq!(c.messages[0].body, "Later");

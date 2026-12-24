@@ -156,8 +156,8 @@ impl PhoneSync {
             if ui
                 .add_enabled(!self.running, egui::Button::new("Sync now"))
                 .on_hover_text(format!(
-                    "Send the open questions and conversations to the phones and apply what \
-                     the phones sent. Happens by itself every {} seconds.",
+                    "Send the open questions, conversations and your drafts to the phones and \
+                     apply what the phones sent. Happens by itself every {} seconds.",
                     phone_sync::SYNC_EVERY.as_secs()
                 ))
                 .clicked()
@@ -686,8 +686,8 @@ impl PairingWindow {
                 .default_open(true)
                 .show(ui, |ui| {
                     ui.weak(
-                        "Paired phones get the pending questions and open conversations, and \
-                         what you answer or reply on a phone comes back here.",
+                        "Paired phones get the pending questions, the open conversations and \
+                         your drafts, and what you do with them on a phone comes back here.",
                     );
                     for p in &self.peers {
                         ui.horizontal(|ui| {
